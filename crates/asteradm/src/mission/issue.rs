@@ -1,16 +1,9 @@
-use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
-    process::Stdio,
-};
+use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
 
 use aster_mesh::{ProvisioningAccess, ReferenceProvisioner, Scope, Topic};
-use rustix::fs::{Mode, OFlags, open, openat};
 use zeroize::Zeroizing;
 
-use crate::Error;
+use crate::{Error, cli::Storage};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Grant {
@@ -63,15 +56,12 @@ impl Grant {
 }
 
 pub(super) fn issue(
+    storage: Storage,
     root_secret: &Path,
-    node: &str,
     grants: &[String],
     control_authority: bool,
     out: &Path,
 ) -> Result<String, Error> {
-    if node.is_empty() || grants.is_empty() {
-        return Err("a node label and at least one grant are required".into());
-    }
     let mut grants = grants
         .iter()
         .map(|grant| Grant::parse(grant))
@@ -83,17 +73,7 @@ pub(super) fn issue(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
         Err(error) => return Err(error.into()),
     }
-    let directory = File::from(open(
-        root_secret
-            .parent()
-            .ok_or("root secret path has no parent")?,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
-    let name = root_secret
-        .file_name()
-        .ok_or("root secret path has no file name")?;
-    let mut provisioner = restore(&directory, Path::new(name))?;
+    let mut provisioner = ReferenceProvisioner::from_seed(*storage.decrypt(root_secret)?)?;
     let accesses = grants
         .iter()
         .map(Grant::access)
@@ -113,53 +93,6 @@ pub(super) fn issue(
     output.write_all(&bytes)?;
     output.sync_all()?;
     Ok(serial)
-}
-
-fn restore(directory: &File, name: &Path) -> Result<ReferenceProvisioner, Error> {
-    let seed = decrypt(&read(directory, name)?)?;
-    let mut seed_array = Zeroizing::new([0u8; 32]);
-    if seed.len() != seed_array.len() {
-        return Err("invalid mission seed length".into());
-    }
-    seed_array.copy_from_slice(&seed);
-    Ok(ReferenceProvisioner::from_seed(*seed_array)?)
-}
-
-fn read(directory: &File, name: &Path) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    File::from(openat(
-        directory,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?)
-    .read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-fn decrypt(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let mut child = super::credential_command()
-        .args(["--name=root-secret.cred", "decrypt", "-", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    let mut input = child.stdin.take().ok_or("cannot open credential input")?;
-    let (written, output) = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || input.write_all(bytes));
-        let output = child.wait_with_output();
-        (writer.join(), output)
-    });
-    let output = output?;
-    let stdout = Zeroizing::new(output.stdout);
-    if !output.status.success() {
-        return Err(format!("systemd-creds decrypt failed ({})", output.status).into());
-    }
-    written.map_err(|_| "credential input writer failed")??;
-    if stdout.is_empty() {
-        return Err("systemd-creds returned an empty credential".into());
-    }
-    Ok(stdout)
 }
 
 #[cfg(test)]

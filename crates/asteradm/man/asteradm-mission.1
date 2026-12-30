@@ -12,20 +12,40 @@ asteradm-mission \- create mission secrets and node bundles
 .SH DESCRIPTION
 Use
 .B mission init
-to create and save the root secret for a mission.
+to create the root secret for a mission.
 Then use
 .B mission issue
 to create node bundles with the required permissions.
-The authority directory stores the encrypted root secret.
-Both commands require MISSION_NAME to select the mission.
-Requires systemd 255 or later.
-Unless the invoking user is root, the commands run systemd-creds through sudo.
-Password prompts require a terminal.
+Both commands require a mission name and an explicit storage choice.
+.TP
+.B \-\-storage none
+Initialization writes exactly 32 raw bytes to standard output.
+Pipe them directly to your secret manager.
+You are responsible for encryption and storage.
+Do not combine this mode with
+.B \-\-json
+or
+.B \-\-authority
+during initialization.
+For issuance, supply the decrypted 32-byte file with
+.BR "\-\-root-secret PATH" .
+.TP
+.B \-\-storage systemd
+Available on Linux only.
+On systemd 252 through 255, run as root.
+The command uses the host key through the versioned libsystemd-shared library.
+On systemd 256 or later, the credentials Varlink service must be available.
+Run both commands as the same user on the same host.
+The command never elevates privileges.
+User scope cannot open existing host credentials.
+After upgrading, decrypt those separately and use
+.BR "\-\-storage none \-\-root-secret PATH" .
 .SH COMMANDS
-.PP
-.B init MISSION_NAME [\-\-authority PATH]
+.B init MISSION_NAME \-\-storage MODE [\-\-authority PATH]
 .RS 4
-Generate and encrypt the root secret for a mission.
+Generate a mission root secret.
+With systemd, save the encrypted credential as
+.BR root-secret.cred .
 .PP
 The default directory is
 .BR $XDG_DATA_HOME/aster/missions/MISSION_NAME .
@@ -38,26 +58,13 @@ to select another directory.
 .PP
 The command creates missing directories and rejects existing output files.
 Directory permissions are 0700. File permissions are 0600.
-.PP
-.TS
-allbox tab(|);
-lb lb
-l l.
-File|Description
-root-secret.cred|Encrypted root secret
-.TE
-.PP
-Encryption uses the system host key.
-Recovery requires this key and the original machine ID.
-A backup of the authority directory alone is insufficient.
 .RE
 .PP
-.B issue MISSION_NAME \-\-node LABEL \-\-grant GRANT... [\-\-root-secret PATH] \%[\-\-control-authority] [\-\-out PATH]
+.B issue MISSION_NAME \-\-storage MODE \-\-node LABEL \-\-grant GRANT... [\-\-root-secret PATH] \%[\-\-control-authority] [\-\-out PATH]
 .RS 4
 Create a node bundle using the root secret created by
 .BR "mission init" .
 Each run creates new node keys and a new UUID serial.
-Recovery requires the system host key and the original machine ID.
 .TP 4
 .B \-\-node LABEL
 Node label shown in the result and used for the default output filename.
@@ -79,14 +86,15 @@ Permit content reads without routing access.
 .RE
 .TP 4
 .B \-\-root-secret PATH
-Encrypted root secret file. The default is
+With systemd, override the encrypted credential path. The default is
 .B root-secret.cred
 in the default authority directory described under
 .BR init .
 .TP 4
 .B \-\-control-authority
 Create an admin bundle with permission to manage the mission.
-The admin node can revoke access, change scope epochs, and distribute new scope keys.
+The admin node can revoke access, change scope epochs,
+and distribute new scope keys.
 .TP 4
 .B \-\-out PATH
 Write the plaintext bundle to this file with permissions 0600.
@@ -97,7 +105,7 @@ in the current directory.
 .B Example
 .PP
 .nf
-asteradm mission issue example \e
+asteradm mission issue example \-\-storage systemd \e
   \-\-node node-1 \e
   \-\-grant 'member:team/alpha:1:telemetry,messages' \e
   \-\-grant 'relay:team/bravo:1'

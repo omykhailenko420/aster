@@ -29,7 +29,7 @@ compatibility matrix format.
   retain the published image digest for packaging.
 - Add a Helm chart that runs one Aster agent with persistent state and
   operator-supplied credentials.
-- Add `asteradm mission init` to generate and encrypt the root secret for a mission.
+- Add `asteradm mission init` to generate a mission root secret.
 - Manage Blob receive interests through the Rust API, agent RPC, or
   `asterctl blob interests`. The node saves interests in the mission database.
   Changes apply to new transfers. Transfers that the node already accepted continue.
@@ -75,6 +75,10 @@ compatibility matrix format.
 
 ### Changed
 
+- Require `--storage systemd` or `--storage none` for `asteradm mission init`
+  and `issue`. On Linux, systemd 252–255 requires root and uses the host key. Systemd
+  256+ uses user credentials over Varlink. To use an older host credential
+  after upgrading, decrypt it separately and use `--storage none --root-secret PATH`.
 - `asterctl` saves a client ID and selects a journal path by default. Use `--client-id` and `--journal` to override them.
 - Moved `asterctl blob-publish`, `blob-read`, and `blob-status` to `blob publish`, `blob read`, and `blob status`.
 
