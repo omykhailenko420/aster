@@ -8,8 +8,8 @@
   - `init` — create node identity keys and an API token.
   - `inspect` — show a stopped node's store summary.
 - `mission` — manage a mission authority.
-  - `init` — generate and encrypt the mission root secret.
-  - `issue` — create a fresh node bundle with explicit grants.
+  - `init` — generate a mission root secret or use `--init-ledger` to create an empty ledger for an existing authority.
+  - `issue` — record issuance and export a bundle with `--out`. Repeat a label to verify the export or use `--replace-identity` with a fresh path.
 
 ## Build
 

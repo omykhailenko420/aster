@@ -1,0 +1,18 @@
+// Regenerate with flatc 25.12.19.
+enum GrantKind : ubyte { Unknown, Member, Relay, ContentOnly }
+
+table Grant {
+  kind:GrantKind;
+  scope:string (required);
+  epochs:[ulong] (required);
+  topics:[string] (required);
+}
+
+table IssuanceRequest {
+  node:string (required);
+  grants:[Grant] (required);
+  control_authority:bool;
+}
+
+root_type IssuanceRequest;
+file_identifier "ASIR";

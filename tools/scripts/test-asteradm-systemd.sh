@@ -16,6 +16,10 @@ grep -q 'require root' /tmp/error
 
 export XDG_DATA_HOME=/tmp/data
 env PATH="" /usr/local/bin/asteradm mission init demo --storage systemd
+asteradm mission init demo --storage systemd --init-ledger
+ledger=$XDG_DATA_HOME/aster/missions/demo/authority.redb
+test "$(stat -c %a "$ledger")" = 600
+runuser -u nobody -- test ! -r "$ledger"
 cred=$XDG_DATA_HOME/aster/missions/demo/root-secret.cred
 test "$(stat -c %a "$cred")" = 600
 systemd-creds decrypt "$cred" - >/dev/null
@@ -24,7 +28,8 @@ env PATH="" /usr/local/bin/asteradm mission issue demo --storage systemd \
 
 head -c 32 /dev/urandom >/tmp/fixture
 systemd-creds encrypt --with-key=host --name=root-secret.cred /tmp/fixture /tmp/fixture.cred
-asteradm mission issue demo --storage systemd --root-secret /tmp/fixture.cred \
+asteradm mission init other --storage systemd --init-ledger --root-secret /tmp/fixture.cred
+asteradm mission issue other --storage systemd --root-secret /tmp/fixture.cred \
     --node two --grant relay:team:1 --out /tmp/two.bundle
 test -s /tmp/one.bundle
 test -s /tmp/two.bundle

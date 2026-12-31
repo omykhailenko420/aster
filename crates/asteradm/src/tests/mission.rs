@@ -4,47 +4,27 @@ use super::*;
 use crate::cli::{Cli, Command};
 
 #[test]
-fn issue_output_defaults_to_label_and_preserves_explicit_paths() {
-    for output in [
-        None,
-        Some("../custom name.bundle"),
-        Some("/var/tmp/custom.bundle"),
-    ] {
-        let mut args = vec![
-            "asteradm",
-            "mission",
-            "issue",
-            "--storage",
-            "systemd",
-            "sample",
-            "--node",
-            "Node-1.example",
-            "--grant",
-            "relay:team:1",
-        ];
-        if let Some(path) = output {
-            args.extend(["--out", path]);
-        }
-        let Command::Mission {
-            command: MissionCommand::Issue { node, out, .. },
-        } = Cli::try_parse_from(args).unwrap().command
-        else {
-            panic!("expected mission issue")
-        };
-        let path = issue_output_path(&node, out);
-        assert_eq!(
-            path.as_os_str(),
-            output.unwrap_or("./Node-1.example.bundle")
-        );
-        if output.is_none() {
-            assert_eq!(
-                std::path::absolute(path).unwrap(),
-                std::env::current_dir()
-                    .unwrap()
-                    .join("Node-1.example.bundle")
-            );
-        }
-    }
+fn issue_requires_an_explicit_export_path() {
+    let args = [
+        "asteradm",
+        "mission",
+        "issue",
+        "sample",
+        "--storage",
+        "systemd",
+        "--node",
+        "node",
+        "--grant",
+        "relay:team:1",
+    ];
+    assert!(Cli::try_parse_from(args).is_err());
+    let Command::Mission {
+        command: MissionCommand::Issue { out, .. },
+    } = Cli::parse_from(args.into_iter().chain(["--out", "../custom name.bundle"])).command
+    else {
+        panic!()
+    };
+    assert_eq!(out, Path::new("../custom name.bundle"));
 }
 
 fn mock_systemd(listener: std::os::unix::net::UnixListener) {

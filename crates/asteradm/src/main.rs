@@ -3,10 +3,11 @@ use std::process::ExitCode;
 use clap::Parser;
 
 mod cli;
+mod error;
 mod mission;
 mod node;
 
-type Error = Box<dyn std::error::Error + Send + Sync>;
+use error::Error;
 
 fn main() -> ExitCode {
     let cli = cli::Cli::parse();
@@ -23,7 +24,7 @@ fn main() -> ExitCode {
         match std::io::stdout().lock().write_all(text.as_bytes()) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-            Err(_) => Err("cannot write output".into()),
+            Err(_) => Err(Error::WriteOutput),
         }
     });
     match result {

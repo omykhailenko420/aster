@@ -19,20 +19,22 @@ to create node bundles with the required permissions.
 Both commands require a mission name and an explicit storage choice.
 .TP
 .B \-\-storage none
-Initialization writes exactly 32 raw bytes to standard output.
+Root secret generation writes exactly 32 raw bytes to standard output.
 Pipe them directly to your secret manager.
 You are responsible for encryption and storage.
 Do not combine this mode with
 .B \-\-json
 or
 .B \-\-authority
-during initialization.
-For issuance, supply the decrypted 32-byte file with
+when generating a root secret.
+For issuance or ledger initialization, supply the decrypted 32-byte file with
 .BR "\-\-root-secret PATH" .
 .TP
 .B \-\-storage systemd
 Available on Linux only.
-On systemd 252 through 255, run as root.
+On systemd 252 through 255, run as root. Use
+.B \-\-system
+consistently to avoid relying on the invoking account's home directory.
 The command uses the host key through the versioned libsystemd-shared library.
 On systemd 256 or later, the credentials Varlink service must be available.
 Run both commands as the same user on the same host.
@@ -60,14 +62,51 @@ The command creates missing directories and rejects existing output files.
 Directory permissions are 0700. File permissions are 0600.
 .RE
 .PP
-.B issue MISSION_NAME \-\-storage MODE \-\-node LABEL \-\-grant GRANT... [\-\-root-secret PATH] \%[\-\-control-authority] [\-\-out PATH]
+.B init MISSION_NAME \-\-storage MODE \-\-init\-ledger [\-\-authority PATH] [\-\-root\-secret PATH]
 .RS 4
-Create a node bundle using the root secret created by
-.BR "mission init" .
-Each run creates new node keys and a new UUID serial.
+Create an empty schema v1 ledger in
+.B authority.redb
+for an existing mission. With systemd, read
+.B root-secret.cred
+from the authority directory unless you supply a different path.
+With external storage, supply the decrypted file.
+You cannot replace an existing ledger or change the root secret this way.
+.PP
+Use one authority directory and the same account for the life of the mission.
+The account must own the directory (0700) and the ledger (0600).
+Protect the host storage and backups.
+The ledger holds unencrypted administrative records.
+If you lose the ledger, recover it from backup.
+Initializing a new one cannot recover prior operations.
+.PP
+Initialization does not import earlier issuances.
+Do not restore an old backup over new issuances.
+.RE
+.PP
+.B issue MISSION_NAME \-\-storage MODE \-\-node LABEL \-\-grant GRANT... \-\-out PATH
+.B [\-\-authority PATH] [\-\-root-secret PATH] [\-\-control-authority]
+.B [\-\-replace-identity]
+.RS 4
+Initialize the ledger once before issuing bundles.
+For a new label, reserve a UUID serial and create a node identity.
+It records that identity and the signed recipient registry together before
+writing the export. The ledger contains a digest of the bundle.
+It cannot recover the private bundle.
+.TP 4
+.B \-\-authority PATH
+Use the same authority directory as for ledger initialization.
 .TP 4
 .B \-\-node LABEL
-Node label shown in the result and used for the default output filename.
+Use one stable label per device. Repeat the request with the same label,
+grants and role to verify an existing export.
+Changing the output path alone cannot create a new identity.
+.TP 4
+.B \-\-replace-identity
+Create a new identity for an existing label, using a fresh export path.
+Use this for changed grants or a changed role.
+Retry a replacement with the same path, including the same working directory
+for relative paths. A different fresh path requests another replacement.
+The previous identity stays in the registry. Revoke it and rekey separately.
 .TP 4
 .B \-\-grant GRANT
 Repeat for each access grant. The format is
@@ -97,16 +136,25 @@ The admin node can revoke access, change scope epochs,
 and distribute new scope keys.
 .TP 4
 .B \-\-out PATH
-Write the plaintext bundle to this file with permissions 0600.
-The default is
-.B ./<LABEL>.bundle
-in the current directory.
+Choose a new file for the plaintext export (0600).
+On retry, check the original export against the recorded digest.
+With
+.BR \-\-json ,
+.B verified_existing
+is true for a successful retry.
+.PP
+If generation stopped before the authority recorded an outcome, preserve
+the ledger and investigate the operation before issuing again.
+If an export is missing or incomplete, restore a protected copy of the
+exact bundle and retry. If you cannot recover it, review possible delivery
+and revocation before authorizing a replacement.
 .PP
 .B Example
 .PP
 .nf
+asteradm mission init example \-\-storage systemd \-\-init-ledger
 asteradm mission issue example \-\-storage systemd \e
-  \-\-node node-1 \e
+  \-\-node node-1 \-\-out node-1.bundle \e
   \-\-grant 'member:team/alpha:1:telemetry,messages' \e
   \-\-grant 'relay:team/bravo:1'
 .fi

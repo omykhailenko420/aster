@@ -12,9 +12,14 @@ aster-core = { path = "../aster-core" }
 aster-redb-store = { path = "../aster-redb-store" }
 clap = { version = "=4.6.6", features = ["derive"] }
 ed25519-dalek = "=3.0.0"
+flatbuffers.workspace = true
 getrandom.workspace = true
+redb.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid = { version = "=1.30.0", features = ["v4"] }
 zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -38,7 +43,7 @@ aster-node = { path = "../aster-node" }
 tempfile = "=3.27.0"
 
 [lints.rust]
-# Only the systemd 252–255 binding opts into unsafe code.
+# Only generated FlatBuffers bindings and the systemd 252–255 binding opt in.
 unsafe_code = "deny"
 
 [lints.clippy]

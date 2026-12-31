@@ -28,16 +28,16 @@ pub(super) fn init(path: &Path, force: bool) -> Result<InitResult, Error> {
     } else {
         std::env::current_dir()?.join(path)
     };
-    let name = path.file_name().ok_or("state must name a node directory")?;
+    let name = path.file_name().ok_or(Error::InvalidStateDirectory)?;
     let (directory, directory_created, parent) = match open(&path, DIRECTORY, Mode::empty()) {
         Ok(directory) => (File::from(directory), false, None),
         Err(rustix::io::Errno::NOENT) => {
             DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
-                .create(path.parent().ok_or("state parent missing")?)?;
+                .create(path.parent().ok_or(Error::InvalidStateDirectory)?)?;
             let parent = open(
-                path.parent().ok_or("state parent missing")?,
+                path.parent().ok_or(Error::InvalidStateDirectory)?,
                 DIRECTORY,
                 Mode::empty(),
             )?;
@@ -60,7 +60,7 @@ pub(super) fn init(path: &Path, force: bool) -> Result<InitResult, Error> {
                     || rustix::fs::FileType::from_raw_mode(entry.st_mode)
                         == rustix::fs::FileType::Directory =>
             {
-                return Err(format!("{name} already exists").into());
+                return Err(Error::AlreadyExists(name));
             }
             Ok(_) | Err(rustix::io::Errno::NOENT) => (),
             Err(error) => return Err(error.into()),

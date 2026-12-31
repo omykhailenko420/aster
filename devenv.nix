@@ -8,7 +8,10 @@
 {
   name = "aster";
 
-  packages = [ pkgs.mise ];
+  packages = [
+    pkgs.mise
+    pkgs.flatbuffers
+  ];
 
   overlays = [ (import inputs.rust-overlay) ];
 
@@ -20,6 +23,7 @@
 
   enterShell = ''
     mise install && echo "[mise] All tools are installed!"
+    echo "[flatc] Regenerate Rust bindings with (cd crates/asteradm/src/mission/store && flatc --rust request.fbs)"
   '';
 
   git-hooks = {

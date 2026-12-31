@@ -13,7 +13,7 @@ pub(crate) fn run(
         NodeCommand::Init(args) => {
             let directory = match args.state {
                 Some(path) => path,
-                None => paths.keys_directory()?,
+                None => paths.keys_directory().map_err(Error::InvalidPath)?,
             };
             let result = init::init(&directory, args.force)?;
             if json {

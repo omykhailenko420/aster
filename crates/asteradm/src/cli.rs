@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::Error;
+
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum Storage {
     /// Manage the raw 32-byte root secret yourself.
@@ -42,7 +44,7 @@ pub(crate) enum Command {
 
 #[derive(Subcommand)]
 pub(crate) enum MissionCommand {
-    /// Create a fresh node bundle from the local mission authority.
+    /// Issue a node bundle or verify a previous export using the authority ledger.
     Issue {
         /// Mission name (one path component).
         #[arg(value_name = "MISSION_NAME", value_parser = parse_mission_name)]
@@ -52,7 +54,10 @@ pub(crate) enum MissionCommand {
         /// Path to the root secret. Required for --storage none.
         #[arg(long, value_name = "PATH", required_if_eq("storage", "none"))]
         root_secret: Option<PathBuf>,
-        /// Node label shown in the result.
+        /// Directory holding authority.redb and the default systemd credential.
+        #[arg(long, value_name = "PATH")]
+        authority: Option<PathBuf>,
+        /// Stable device label. Reuse it to verify an existing export.
         #[arg(long, value_name = "LABEL", value_parser = parse_node_label)]
         node: String,
         /// Access grant: type:scope:epochs[:topics]. Repeat for each grant.
@@ -63,19 +68,27 @@ pub(crate) enum MissionCommand {
         /// Create an admin bundle with permission to manage the mission.
         #[arg(long)]
         control_authority: bool,
-        /// New plaintext bundle file, created with mode 0600. Defaults to ./<LABEL>.bundle.
+        /// Issue a fresh identity for a known label. Use a new path. Prior credentials remain valid.
+        #[arg(long)]
+        replace_identity: bool,
+        /// Plaintext bundle export (0600). Repeat the same path to verify a previous export.
         #[arg(long, value_name = "PATH")]
-        out: Option<PathBuf>,
+        out: PathBuf,
     },
-    /// Create a mission root secret. With --storage none, stdout contains only the raw seed.
+    /// Create a mission root secret or initialize its ledger.
     Init {
         /// Mission name (one path component).
         #[arg(value_name = "MISSION_NAME", value_parser = parse_mission_name)]
         mission_name: String,
         #[arg(long, value_enum)]
         storage: Storage,
-        /// Systemd authority directory. Defaults to $XDG_DATA_HOME/aster/missions/MISSION_NAME.
-        #[cfg_attr(not(any(target_os = "linux", test)), arg(hide = true))]
+        /// Create an empty ledger for an existing authority. Leave the root secret unchanged.
+        #[arg(long)]
+        init_ledger: bool,
+        /// Existing root secret for --init-ledger. Required with --storage none.
+        #[arg(long, value_name = "PATH", requires = "init_ledger")]
+        root_secret: Option<PathBuf>,
+        /// Authority directory. Defaults to $XDG_DATA_HOME/aster/missions/MISSION_NAME.
         #[arg(long, value_name = "PATH")]
         authority: Option<PathBuf>,
     },
@@ -104,12 +117,12 @@ pub(crate) struct InitArgs {
     pub force: bool,
 }
 
-fn parse_mission_name(value: &str) -> Result<String, String> {
-    aster_mesh::paths::validate_mission_name(value)?;
+fn parse_mission_name(value: &str) -> Result<String, Error> {
+    aster_mesh::paths::validate_mission_name(value).map_err(Error::InvalidPath)?;
     Ok(value.to_owned())
 }
 
-fn parse_node_label(value: &str) -> Result<String, String> {
+fn parse_node_label(value: &str) -> Result<String, Error> {
     if !value
         .as_bytes()
         .first()
@@ -118,7 +131,7 @@ fn parse_node_label(value: &str) -> Result<String, String> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
     {
-        return Err("node label must start with an ASCII letter or digit and contain only ASCII letters, digits, dots, and hyphens".into());
+        return Err(Error::InvalidNodeLabel);
     }
     Ok(value.to_owned())
 }

@@ -90,3 +90,33 @@ fn requires_explicit_storage_and_clean_binary_output() {
         assert!(result.stdout.is_empty());
     }
 }
+
+#[test]
+fn ledger_requires_an_existing_authority_and_never_replaces_it() {
+    use std::{fs, os::unix::fs::MetadataExt};
+    let temp = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_asteradm"));
+    cmd.env("XDG_DATA_HOME", temp.path())
+        .current_dir(temp.path())
+        .args([
+            "mission",
+            "init",
+            "sample",
+            "--storage",
+            "none",
+            "--init-ledger",
+            "--root-secret",
+            "seed",
+        ]);
+    assert!(!cmd.output().unwrap().status.success());
+    fs::write(temp.path().join("seed"), [1; 32]).unwrap();
+    assert!(cmd.output().unwrap().status.success());
+    let dir = temp.path().join("aster/missions/sample");
+    assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+    assert_eq!(
+        dir.join("authority.redb").metadata().unwrap().mode() & 0o777,
+        0o600
+    );
+    assert!(!cmd.output().unwrap().status.success());
+    assert_eq!(fs::read(temp.path().join("seed")).unwrap(), [1; 32]);
+}
