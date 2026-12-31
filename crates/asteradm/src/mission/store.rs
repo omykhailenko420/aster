@@ -1,3 +1,4 @@
+mod admin;
 mod request;
 mod status;
 
@@ -16,10 +17,11 @@ use redb::{
 pub(super) use request::GrantKind;
 use rustix::fs::{Mode, OFlags, open, openat};
 use sha2::{Digest, Sha256};
-use status::{Event, IssuanceOperationStatus as Status, StoredStatus};
+pub(super) use status::IssuanceOperationStatus as Status;
+use status::{Event, StoredStatus};
 use uuid::Uuid;
 
-use super::issue::Grant;
+use super::{issue::Grant, recovery::Pending};
 use crate::Error;
 
 pub(super) const NAME: &str = "authority.redb";
@@ -32,10 +34,13 @@ const OPERATIONS: TableDefinition<Id, (Serial, Id, &[u8], StoredStatus)> =
 const SERIALS: TableDefinition<Serial, Id> = TableDefinition::new("serials");
 
 const LABELS: TableDefinition<&str, (Id, bool)> = TableDefinition::new("labels");
+// Created on first use so earlier v1 ledgers can still open.
+const RECOVERY: TableDefinition<Serial, Id> = TableDefinition::new("recovery");
 const REGISTRY: TableDefinition<(), &[u8]> = TableDefinition::new("registry");
 
 pub(super) struct Ledger {
     db: Database,
+    pub(super) directory: File,
     mission: Id,
     authority: Id,
 }
@@ -46,48 +51,65 @@ impl Ledger {
         provisioner: &ReferenceProvisioner,
         create: bool,
     ) -> Result<Self, Error> {
-        let (directory, file) = ledger_file(path, create)?;
+        if !create {
+            let ledger = Self::administrative(path)?;
+            if ledger.mission != provisioner.mission_id()
+                || ledger.authority != provisioner.authority_id()
+            {
+                return Err(Error::WrongAuthority);
+            }
+            return Ok(ledger);
+        }
+        let (directory, file) = ledger_file(path, true)?;
         let db = Database::builder().create_with_backend(FileBackend::new(file))?;
         let mission = provisioner.mission_id();
         let authority = provisioner.authority_id();
         let ledger = Self {
             db,
+            directory,
             mission,
             authority,
         };
-        if create {
-            let write = ledger.write()?;
-            write
-                .open_table(METADATA)?
-                .insert((), (VERSION, mission, authority))?;
-            write.open_table(OPERATIONS)?;
-            write.open_table(SERIALS)?;
-            write.open_table(LABELS)?;
-            write.open_table(REGISTRY)?;
-            write.commit()?;
-            directory.sync_all()?;
-        } else {
-            let read = ledger.db.begin_read()?;
-            let (version, stored_mission, stored_authority) = read
-                .open_table(METADATA)?
-                .get(())?
-                .ok_or(Error::InvalidLedger("missing metadata"))?
-                .value();
-            if (stored_mission, stored_authority) != (mission, authority) {
-                return Err(Error::WrongAuthority);
-            }
-            match version {
-                VERSION => (),
-                // 1 => ledger.migrate_v1_to_v2()?,
-                other => return Err(Error::UnsupportedVersion(other)),
-            }
-            if read.open_table(OPERATIONS)?.len()? != read.open_table(SERIALS)?.len()? {
-                return Err(Error::InvalidLedger("inconsistent serial index"));
-            }
-            read.open_table(LABELS)?;
-            read.open_table(REGISTRY)?;
-        }
+        let write = ledger.write()?;
+        write
+            .open_table(METADATA)?
+            .insert((), (VERSION, mission, authority))?;
+        write.open_table(OPERATIONS)?;
+        write.open_table(SERIALS)?;
+        write.open_table(LABELS)?;
+        write.open_table(REGISTRY)?;
+        write.commit()?;
+        ledger.directory.sync_all()?;
         Ok(ledger)
+    }
+
+    pub(super) fn administrative(path: &Path) -> Result<Self, Error> {
+        let (directory, file) = ledger_file(path, false)?;
+        let db = Database::builder().create_with_backend(FileBackend::new(file))?;
+
+        let read = db.begin_read()?;
+        let (version, stored_mission, stored_authority) = read
+            .open_table(METADATA)?
+            .get(())?
+            .ok_or(Error::InvalidLedger("missing metadata"))?
+            .value();
+
+        match version {
+            VERSION => (),
+            // 1 => ledger.migrate_v1_to_v2()?,
+            other => return Err(Error::UnsupportedVersion(other)),
+        }
+        if read.open_table(OPERATIONS)?.len()? != read.open_table(SERIALS)?.len()? {
+            return Err(Error::InvalidLedger("inconsistent serial index"));
+        }
+        read.open_table(LABELS)?;
+        read.open_table(REGISTRY)?;
+        Ok(Self {
+            db,
+            directory,
+            mission: stored_mission,
+            authority: stored_authority,
+        })
     }
 
     // fn migrate_v1_to_v2(&self) -> Result<(), Error> {
@@ -122,9 +144,10 @@ impl Ledger {
                 .value()
                 .0;
             match Status::decode(status)? {
-                Status::Issued { node, .. } => {
+                Status::Issued { node, .. } | Status::Exported { node, .. } => {
                     issued.insert(Uuid::from_bytes(serial), node);
                 }
+                Status::Abandoned(_) => (),
                 _ if current != id.value() => {
                     return Err(Error::InvalidLedger("orphaned reservation"));
                 }
@@ -193,13 +216,23 @@ impl Ledger {
                     .get(id)?
                     .ok_or(Error::InvalidLedger("missing operation"))?;
                 let (serial, hash, original, status) = row.value();
-                if !replace || (replacement && candidate == id) {
+                let status = Status::decode(status)?;
+                if matches!(status, Status::Abandoned(_)) {
+                    if candidate == id || replacement != replace {
+                        return Err(Error::Abandoned);
+                    }
+                    Status::Reserved
+                } else if !replace || (replacement && candidate == id) {
                     if hash != digest || original != request {
                         return Err(Error::RequestChanged);
                     }
+                    if candidate != id {
+                        return Err(Error::WrongExportPath);
+                    }
                     return Ok((id, Uuid::from_bytes(serial)));
+                } else {
+                    status.transition(Event::Replace)?
                 }
-                Status::decode(status)?.transition(Event::Replace)?
             } else if replace {
                 return Err(Error::NoIdentity);
             } else {
@@ -236,6 +269,9 @@ impl Ledger {
         let (serial, hash, request, status) = row.value();
         let current = Status::decode(status)?;
         let next = current.transition(event)?;
+        if matches!(next, Status::Staging { .. }) {
+            write.open_table(RECOVERY)?.insert(serial, id)?;
+        }
         if current != next {
             let bytes = request.to_vec();
             drop(row);
@@ -244,20 +280,44 @@ impl Ledger {
         Ok(next)
     }
 
-    pub(super) fn begin_generation(
-        &self,
-        id: Id,
-        output_exists: bool,
-    ) -> Result<Option<Id>, Error> {
+    pub(super) fn has_recovery(&self, serial: Uuid) -> Result<bool, Error> {
+        let read = self.db.begin_read()?;
+        let table = match read.open_table(RECOVERY) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(table.get(serial.into_bytes())?.is_some())
+    }
+
+    pub(super) fn status(&self, id: Id) -> Result<Status, Error> {
+        let read = self.db.begin_read()?;
+        let operations = read.open_table(OPERATIONS)?;
+        let row = operations
+            .get(id)?
+            .ok_or(Error::InvalidLedger("missing operation"))?;
+        Status::decode(row.value().3)
+    }
+
+    fn update(&self, id: Id, event: Event) -> Result<(), Error> {
         let write = self.write()?;
-        if let Status::Issued { bundle_hash, .. } = Self::transition(&write, id, Event::Begin)? {
-            return Ok(Some(bundle_hash));
-        }
-        if output_exists {
-            return Err(Error::OutputExists);
-        }
+        let next = Self::transition(&write, id, event)?;
         write.commit()?;
-        Ok(None)
+        tracing::debug!(status = %next, "issuance state saved");
+        Ok(())
+    }
+
+    pub(super) fn begin_generation(&self, id: Id) -> Result<(), Error> {
+        self.update(id, Event::Begin)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn stage(&self, id: Id, node: Id, bundle_hash: Id) -> Result<(), Error> {
+        self.update(id, Event::Stage { node, bundle_hash })
+    }
+
+    pub(super) fn exported(&self, id: Id) -> Result<(), Error> {
+        self.update(id, Event::Export)
     }
 
     pub(super) fn record(
@@ -341,11 +401,11 @@ mod tests {
             reserve(&ledger, "relay:x:3"),
             Err(Error::RequestChanged)
         ));
-        ledger.begin_generation(id, false)?;
+        ledger.begin_generation(id)?;
         drop(ledger);
         let ledger = open(false)?;
         assert!(matches!(
-            ledger.begin_generation(id, false),
+            ledger.begin_generation(id),
             Err(Error::InterruptedGeneration)
         ));
         Ok(())
@@ -358,7 +418,10 @@ mod tests {
         let ledger = Ledger::open(&dir.path().join("mission"), &p, true)?;
         super::super::issue::issue(
             &mut p,
-            &ledger,
+            super::super::recovery::Recovery {
+                ledger: &ledger,
+                systemd: None,
+            },
             "one",
             &["relay:x:1".into()],
             false,

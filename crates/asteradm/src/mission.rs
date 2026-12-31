@@ -13,6 +13,7 @@ use crate::{
 };
 
 mod issue;
+mod recovery;
 mod store;
 #[cfg(any(target_os = "linux", test))]
 mod systemd;
@@ -22,7 +23,43 @@ pub(crate) fn run(
     json: bool,
     paths: aster_mesh::paths::Paths,
 ) -> Result<String, Error> {
+    let admin = |args: crate::cli::AuthorityArgs| {
+        let directory = authority_directory(paths, &args.mission_name, args.authority)?;
+        store::Ledger::administrative(&directory)
+    };
     match command {
+        MissionCommand::Status { mission, node } => admin(mission)?.describe(&node, json),
+        MissionCommand::Abandon {
+            mission,
+            node,
+            serial,
+        } => {
+            admin(mission)?.abandon(&node, serial)?;
+            Ok(if json {
+                format!(
+                    "{}\n",
+                    serde_json::json!({"node":node,"serial":serial.to_string(),"status":"abandoned"})
+                )
+            } else {
+                format!("Abandoned issuance {serial} for {node}\n")
+            })
+        }
+        MissionCommand::Cleanup { mission, force } => {
+            if !force {
+                return Err(Error::ForceRequired);
+            }
+            let (removed, unfinished) = admin(mission)?.cleanup()?;
+            Ok(if json {
+                format!(
+                    "{}\n",
+                    serde_json::json!({"removed":removed,"unconfirmed_exports":unfinished})
+                )
+            } else {
+                format!(
+                    "Removed {removed} recovery copies ({unfinished} without a confirmed export)\n"
+                )
+            })
+        }
         MissionCommand::Init {
             storage,
             authority,
@@ -38,6 +75,7 @@ pub(crate) fn run(
             let provisioner =
                 aster_mesh::ReferenceProvisioner::from_seed(*storage.decrypt(&path)?)?;
             store::Ledger::open(&directory, &provisioner, true)?;
+            tracing::info!("authority ledger initialized");
             let ledger = directory.join(store::NAME);
             if json {
                 Ok(format!(
@@ -67,9 +105,19 @@ pub(crate) fn run(
             let mut provisioner =
                 aster_mesh::ReferenceProvisioner::from_seed(*storage.decrypt(&path)?)?;
             let ledger = store::Ledger::open(&directory, &provisioner, false)?;
-            let (serial, verified) = issue::issue(
+            if matches!(storage, Storage::None) {
+                eprintln!(
+                    "Warning: --storage none creates no recovery copy. Protect the plaintext export and keep your own backup."
+                );
+            }
+            let recovery = recovery::Recovery {
+                ledger: &ledger,
+                #[cfg(any(target_os = "linux", test))]
+                systemd: matches!(storage, Storage::Systemd).then_some(&systemd::SYSTEMD),
+            };
+            let (serial, outcome) = issue::issue(
                 &mut provisioner,
-                &ledger,
+                recovery,
                 &node,
                 &grants,
                 control_authority,
@@ -77,12 +125,16 @@ pub(crate) fn run(
                 &out,
             )?;
             let serial = serial.to_string();
-            let action = if verified { "Verified" } else { "Issued" };
+            let action = match outcome {
+                issue::Outcome::Issued => "Issued",
+                issue::Outcome::Verified => "Verified",
+                issue::Outcome::Recovered => "Recovered",
+            };
             let display = out.to_string_lossy();
             if json {
                 Ok(format!(
                     "{}\n",
-                    serde_json::json!({"node": node, "serial": serial, "out": display, "verified_existing": verified})
+                    serde_json::json!({"node": node, "serial": serial, "out": display, "verified_existing": outcome == issue::Outcome::Verified, "recovered": outcome == issue::Outcome::Recovered})
                 ))
             } else {
                 Ok(format!(

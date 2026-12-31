@@ -59,6 +59,8 @@ pub(crate) enum Error {
     InvalidGrantName(String),
     #[error("at least one grant is required")]
     MissingGrant,
+    #[error("choose an export path outside the pending recovery directory")]
+    ReservedDirectory,
     #[error("expected a bundle file name")]
     InvalidExportPath,
     #[error("output path already exists")]
@@ -99,8 +101,26 @@ pub(crate) enum Error {
     ReusedPath,
     #[error("reconcile the previous operation before replacement")]
     PendingReplacement,
-    #[error("interrupted generation: reconcile this operation before retrying")]
+    #[error("interrupted generation: use mission status and review before mission abandon")]
     InterruptedGeneration,
+    #[error("mission cleanup requires --force")]
+    ForceRequired,
+    #[error("no operation for this node label")]
+    UnknownNode,
+    #[error("serial does not match the current operation")]
+    WrongSerial,
+    #[error("cannot abandon a recorded issuance")]
+    AlreadyIssued,
+    #[error("operation abandoned: authorize a new request with a fresh output path")]
+    Abandoned,
+    #[error("retry with the original output path")]
+    WrongExportPath,
+    #[error("retry with --storage systemd to recover the bundle")]
+    NeedsSystemd,
+    #[error("recovery copy is missing or damaged: inspect the operation with mission status")]
+    InvalidRecovery,
+    #[error("expected a private, owner-only recovery file with mode 0600")]
+    InsecureRecovery,
     #[error("serial already reserved")]
     SerialConflict,
     #[error("unknown issuance status {0}")]

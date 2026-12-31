@@ -33,6 +33,14 @@ Show the result as JSON. This option can appear before or after the subcommands.
 .TP 4
 .BR \-h ", " \-\-help
 Show help for the selected command and exit.
+.SH ENVIRONMENT
+.TP
+.B RUST_LOG
+Set this to
+.B asteradm=info
+to log mission operations to standard error. The default level is warn.
+Debug builds use text. Release builds use JSON for tracing events.
+Protect logs because they can include issuance serials.
 .SH EXIT STATUS
 0 on success or help, 1 on command failure, 2 for invalid or missing arguments.
 .SH SEE ALSO

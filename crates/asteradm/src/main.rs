@@ -4,6 +4,7 @@ use clap::Parser;
 
 mod cli;
 mod error;
+mod logging;
 mod mission;
 mod node;
 
@@ -11,6 +12,7 @@ use error::Error;
 
 fn main() -> ExitCode {
     let cli = cli::Cli::parse();
+    let _guard = logging::setup();
     let result = match cli.command {
         cli::Command::Mission { command } => {
             mission::run(command, cli.json, aster_mesh::paths::Paths::new(cli.system))

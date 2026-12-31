@@ -44,6 +44,30 @@ pub(crate) enum Command {
 
 #[derive(Subcommand)]
 pub(crate) enum MissionCommand {
+    /// Show the latest issuance for a device without reading the mission secret.
+    Status {
+        #[command(flatten)]
+        mission: AuthorityArgs,
+        #[arg(long, value_name = "LABEL", value_parser = parse_node_label)]
+        node: String,
+    },
+    /// Retire an unfinished operation. This cannot revoke an issued credential.
+    Abandon {
+        #[command(flatten)]
+        mission: AuthorityArgs,
+        #[arg(long, value_name = "LABEL", value_parser = parse_node_label)]
+        node: String,
+        #[arg(long, value_name = "UUID")]
+        serial: uuid::Uuid,
+    },
+    /// Permanently remove all encrypted recovery copies for the mission.
+    Cleanup {
+        #[command(flatten)]
+        mission: AuthorityArgs,
+        /// Confirm removal, including copies awaiting export.
+        #[arg(long, required = true)]
+        force: bool,
+    },
     /// Issue a node bundle or verify a previous export using the authority ledger.
     Issue {
         /// Mission name (one path component).
@@ -92,6 +116,15 @@ pub(crate) enum MissionCommand {
         #[arg(long, value_name = "PATH")]
         authority: Option<PathBuf>,
     },
+}
+
+#[derive(Args)]
+pub(crate) struct AuthorityArgs {
+    #[arg(value_name = "MISSION_NAME", value_parser = parse_mission_name)]
+    pub mission_name: String,
+    /// Directory containing authority.redb.
+    #[arg(long, value_name = "PATH")]
+    pub authority: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]

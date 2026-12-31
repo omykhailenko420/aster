@@ -50,6 +50,14 @@ impl Temp {
         );
     }
 
+    fn admin(&self, action: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_asteradm"));
+        command
+            .args(["mission", action, "sample", "--json", "--authority"])
+            .arg(self.0.join("authority"));
+        command
+    }
+
     fn issue(&self, node: &str, out: &str) -> Command {
         self.issue_grants(node, out, &["member:team/alpha:1:telemetry,messages"])
     }
@@ -202,6 +210,28 @@ fn retries_verify_the_original_export_or_stop() {
         serde_json::from_slice(&assert_success(cmd.output().unwrap()).stdout).unwrap()
     };
     let first = run(&mut issue);
+    let status = run(temp.admin("status").args(["--node", "node"]));
+    assert_eq!(status["status"], "exported");
+    assert_eq!(status["serial"], first["serial"]);
+    assert_eq!(status["recovery_copy_present"], false);
+    assert_eq!(
+        status["grants"][0],
+        "member:team/alpha:1:messages,telemetry"
+    );
+    assert!(
+        !temp
+            .admin("abandon")
+            .args([
+                "--node",
+                "node",
+                "--serial",
+                first["serial"].as_str().unwrap()
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     assert_eq!(first["verified_existing"], false);
     let retry = run(&mut issue);
     assert_eq!(retry["serial"], first["serial"]);
@@ -290,7 +320,7 @@ fn systemd_round_trip_uses_the_default_mission_directory() {
         assert_success(command("init").arg("--init-ledger").output().unwrap());
         private(&directory.join("authority.redb"));
         assert_eq!(
-            fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
             0o700
         );
         let mut command = command("issue");
@@ -304,6 +334,23 @@ fn systemd_round_trip_uses_the_default_mission_directory() {
             ])
             .arg(temp.0.join("bundle"));
         assert_success(command.output().unwrap());
+        let path = temp.0.join("bundle");
+        let original = Zeroizing::new(fs::read(&path).unwrap());
+        let serial = ProvisioningBundle::from_bytes(&original).unwrap().serial();
+        let copy = directory.join("pending").join(format!("{serial}.cred"));
+        private(&copy);
+        let encrypted = fs::read(&copy).unwrap();
+        assert!(encrypted != *original);
+        fs::remove_file(&path).unwrap();
+        fs::write(&copy, b"damaged").unwrap();
+        assert!(!command.output().unwrap().status.success());
+        assert!(!path.exists());
+        fs::write(&copy, encrypted).unwrap();
+        let result = assert_success(command.arg("--json").output().unwrap());
+        let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(receipt["recovered"], true);
+        assert_eq!(receipt["serial"], serial.to_string());
+        assert!(fs::read(&path).unwrap() == *original);
         assert!(open(&temp, "bundle").can_route_event(&Scope::new("team/alpha").unwrap(), 1));
     }
 }
@@ -357,4 +404,78 @@ fn invalid_seed_length_leaves_no_output() {
         assert!(!result.status.success());
         assert!(!temp.0.join("rejected").exists());
     }
+}
+
+#[test]
+fn abandonment_retires_only_the_selected_unfinished_serial() {
+    let temp = Temp::new();
+    temp.init();
+    let items = (1..=17)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let grant = format!("member:team:{items}:{items}");
+    let mut failed = temp.issue_grants("unit", "first", &[&grant]);
+    let result = failed.output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("too many content grants"));
+    let status = || -> serde_json::Value {
+        serde_json::from_slice(
+            &assert_success(
+                temp.admin("status")
+                    .args(["--node", "unit"])
+                    .output()
+                    .unwrap(),
+            )
+            .stdout,
+        )
+        .unwrap()
+    };
+    let operation = status();
+    assert_eq!(operation["status"], "generating");
+    let serial = operation["serial"].as_str().unwrap();
+    let abandon = |id: &str| {
+        temp.admin("abandon")
+            .args(["--node", "unit", "--serial", id])
+            .output()
+            .unwrap()
+    };
+    assert!(!abandon(&uuid::Uuid::new_v4().to_string()).status.success());
+    assert_success(abandon(serial));
+    assert_eq!(status()["status"], "abandoned");
+    assert!(!failed.output().unwrap().status.success());
+    assert_success(temp.issue("unit", "second").output().unwrap());
+    assert_ne!(status()["serial"], serial);
+    assert!(!abandon(serial).status.success());
+}
+
+#[test]
+fn manual_issuance_warns_and_keeps_tracing_off_stdout() {
+    let temp = Temp::new();
+    temp.init();
+    let result = assert_success(
+        temp.issue("private-label", "private-path")
+            .arg("--json")
+            .env("RUST_LOG", "trace")
+            .output()
+            .unwrap(),
+    );
+    let _: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let log = String::from_utf8(result.stderr).unwrap();
+    assert!(log.contains("no recovery copy"));
+    assert!(log.contains("bundle exported"));
+    if !cfg!(debug_assertions) {
+        let event = log
+            .lines()
+            .find(|line| line.contains("bundle exported"))
+            .unwrap();
+        let event: serde_json::Value = serde_json::from_str(event).unwrap();
+        assert_eq!(event["level"], "INFO");
+    }
+    for private in ["private-label", "private-path", "team/alpha", "messages"] {
+        assert!(!log.contains(private));
+    }
+    assert!(!temp.admin("cleanup").output().unwrap().status.success());
+    assert_success(temp.admin("cleanup").arg("--force").output().unwrap());
+    assert!(temp.0.join("private-path").exists());
 }

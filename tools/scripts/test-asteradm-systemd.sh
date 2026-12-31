@@ -33,3 +33,13 @@ asteradm mission issue other --storage systemd --root-secret /tmp/fixture.cred \
     --node two --grant relay:team:1 --out /tmp/two.bundle
 test -s /tmp/one.bundle
 test -s /tmp/two.bundle
+
+pending=$XDG_DATA_HOME/aster/missions/demo/pending
+test "$(stat -c %a "$pending")" = 700
+test "$(stat -c %a "$pending"/*.cred)" = 600
+mv /tmp/one.bundle /tmp/original.bundle
+asteradm mission issue demo --storage systemd --node one --grant relay:team:1 --out /tmp/one.bundle
+cmp /tmp/original.bundle /tmp/one.bundle
+asteradm mission cleanup demo --force
+test -z "$(ls -A "$pending")"
+test -s /tmp/one.bundle

@@ -14,7 +14,10 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::store::{GrantKind, Ledger};
+use super::{
+    recovery::Recovery,
+    store::{GrantKind, Status},
+};
 use crate::Error;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -87,15 +90,22 @@ pub(super) fn parse_grants(grants: &[String]) -> Result<Vec<Grant>, Error> {
     Ok(grants)
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) enum Outcome {
+    Issued,
+    Verified,
+    Recovered,
+}
+
 pub(super) fn issue(
     provisioner: &mut ReferenceProvisioner,
-    ledger: &Ledger,
+    recovery: Recovery<'_>,
     node: &str,
     grants: &[String],
     control_authority: bool,
     replace: bool,
     out: &Path,
-) -> Result<(Uuid, bool), Error> {
+) -> Result<(Uuid, Outcome), Error> {
     let grants = parse_grants(grants)?;
     let accesses = grants
         .iter()
@@ -113,23 +123,68 @@ pub(super) fn issue(
         Mode::empty(),
     )?);
     let path = parent.join(name);
+    let ledger = recovery.ledger;
+    super::recovery::Pending::check_export_directory(&ledger.directory, &directory)?;
     ledger.restore(provisioner)?;
     let (id, serial) = ledger.reserve(node, &grants, control_authority, &path, replace)?;
-    if let Some(expected) = ledger.begin_generation(id, path.try_exists()?)? {
-        verify_export(&directory, name, expected)?;
-        return Ok((serial, true));
-    }
-    let (identity, bundle) = provisioner.issue_with_serial(serial, &accesses, control_authority)?;
-    let bytes = Zeroizing::new(bundle.to_bytes()?);
-    ledger.record(
-        id,
-        identity,
-        Sha256::digest(&*bytes).into(),
-        &provisioner.export_rekey_registry()?,
-    )?;
+    let status = ledger.status(id)?;
+    tracing::info!(%serial, %status, "issuance opened");
+    let exists = match std::fs::symlink_metadata(&path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    let (bytes, outcome) = match status {
+        Status::Reserved => {
+            if exists {
+                return Err(Error::OutputExists);
+            }
+            ledger.begin_generation(id)?;
+            let (identity, bundle) =
+                provisioner.issue_with_serial(serial, &accesses, control_authority)?;
+            let bytes = Zeroizing::new(bundle.to_bytes()?);
+            #[cfg(any(target_os = "linux", test))]
+            recovery.stage(id, serial, identity, &bytes)?;
+            ledger.record(
+                id,
+                identity,
+                Sha256::digest(&*bytes).into(),
+                &provisioner.export_rekey_registry()?,
+            )?;
+            (bytes, Outcome::Issued)
+        }
+        Status::Generating => return Err(Error::InterruptedGeneration),
+        Status::Abandoned(_) => return Err(Error::Abandoned),
+        Status::Staging { node, bundle_hash } => {
+            if exists {
+                return Err(Error::OutputExists);
+            }
+            let bytes = recovery.load(serial, bundle_hash)?;
+            let bundle = aster_mesh::ProvisioningBundle::from_bytes(&bytes)?;
+            provisioner.restore_issued_bundle(bundle, serial, node)?;
+            ledger.record(id, node, bundle_hash, &provisioner.export_rekey_registry()?)?;
+            tracing::info!(%serial, "resumed staged issuance");
+            (bytes, Outcome::Recovered)
+        }
+        Status::Issued { bundle_hash, .. } | Status::Exported { bundle_hash, .. } => {
+            if exists {
+                verify_export(&directory, name, bundle_hash)?;
+                if matches!(status, Status::Issued { .. }) {
+                    ledger.exported(id)?;
+                }
+                tracing::info!(%serial, "existing export verified");
+                return Ok((serial, Outcome::Verified));
+            }
+            let bytes = recovery.load(serial, bundle_hash)?;
+            tracing::info!(%serial, "recovered recorded bundle");
+            (bytes, Outcome::Recovered)
+        }
+    };
     write_export(&directory, name, &bytes)
         .map_err(|source| Error::ExportFailed { serial, source })?;
-    Ok((serial, false))
+    ledger.exported(id)?;
+    tracing::info!(%serial, "bundle exported");
+    Ok((serial, outcome))
 }
 
 const FILE_FLAGS: OFlags = OFlags::CLOEXEC.union(OFlags::NOFOLLOW);

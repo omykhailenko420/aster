@@ -37,7 +37,7 @@ impl SystemdStorage<'_> {
             Err(rustix::io::Errno::NOENT) => (),
             Err(error) => return Err(error.into()),
         }
-        let encrypted = self.encrypt(seed)?;
+        let encrypted = self.encrypt(NAME, seed)?;
         rustix::fs::fchmod(&directory, Mode::from_raw_mode(0o700))?;
         let mut file = File::from(openat(
             &directory,
@@ -59,18 +59,31 @@ impl SystemdStorage<'_> {
         result
     }
 
-    fn encrypt(&self, seed: &[u8; 32]) -> Result<String, Error> {
+    pub(super) fn encrypt(&self, name: &str, bytes: &[u8]) -> Result<String, Error> {
         if cfg!(target_os = "linux") && !Path::new(self.socket).try_exists()? {
-            return legacy::encrypt(seed);
+            return legacy::encrypt(name, bytes);
         }
         self.call(
             "io.systemd.Credentials.Encrypt",
-            json!({"name": NAME, "scope": "user", "data": BASE64_STANDARD.encode(seed)}),
+            json!({"name": name, "scope": "user", "data": BASE64_STANDARD.encode(bytes)}),
             "blob",
         )
     }
 
     pub(super) fn decrypt(&self, file: File, seed: &mut [u8; 32]) -> Result<(), Error> {
+        let bytes = self.decrypt_bytes(NAME, file)?;
+        if bytes.len() != seed.len() {
+            return Err(SystemdError::InvalidSecret.into());
+        }
+        seed.copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    pub(super) fn decrypt_bytes(
+        &self,
+        name: &str,
+        file: File,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
         let mut blob = String::new();
         file.take(1024 * 1024 + 1).read_to_string(&mut blob)?;
         if blob.len() > 1024 * 1024 {
@@ -78,17 +91,17 @@ impl SystemdStorage<'_> {
         }
         blob.retain(|c| !c.is_ascii_whitespace());
         if cfg!(target_os = "linux") && !Path::new(self.socket).try_exists()? {
-            return legacy::decrypt(&blob, seed);
+            return legacy::decrypt(name, &blob);
         }
         let data = Zeroizing::new(self.call(
             "io.systemd.Credentials.Decrypt",
-            json!({"name": NAME, "scope": "user", "blob": blob}),
+            json!({"name": name, "scope": "user", "blob": blob}),
             "data",
         )?);
-        if BASE64_STANDARD.decode_slice(data.as_bytes(), seed) != Ok(seed.len()) {
-            return Err(SystemdError::InvalidSecret.into());
-        }
-        Ok(())
+        BASE64_STANDARD
+            .decode(data.as_bytes())
+            .map(Zeroizing::new)
+            .map_err(|_| SystemdError::InvalidCredential.into())
     }
 
     fn call(&self, method: &'static str, params: Value, output: &str) -> Result<String, Error> {

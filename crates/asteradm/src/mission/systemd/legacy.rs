@@ -138,28 +138,25 @@ fn library() -> Result<Library, Error> {
     .map_err(|_| SystemdError::UnsupportedLibrary)?)
 }
 
-pub(super) fn encrypt(seed: &[u8; 32]) -> Result<String, Error> {
-    let blob = transform(seed, true)?;
+pub(super) fn encrypt(name: &str, bytes: &[u8]) -> Result<String, Error> {
+    let blob = transform(name, bytes, true)?;
     Ok(BASE64_STANDARD.encode(&*blob))
 }
 
-pub(super) fn decrypt(blob: &str, seed: &mut [u8; 32]) -> Result<(), Error> {
+pub(super) fn decrypt(name: &str, blob: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
     let bytes = BASE64_STANDARD
         .decode(blob)
         .map_err(|_| SystemdError::InvalidCredential)?;
     if !bytes.starts_with(&HOST) {
         return Err(SystemdError::ExpectedHostCredential.into());
     }
-    let data = transform(&bytes, false)?;
-    if data.len() != seed.len() {
-        return Err(SystemdError::InvalidSecret.into());
-    }
-    seed.copy_from_slice(&data);
-    Ok(())
+    transform(name, &bytes, false)
 }
 
 #[allow(unsafe_code)]
-fn transform(input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>, Error> {
+fn transform(name: &str, input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let credential = std::ffi::CString::new(name).map_err(|_| SystemdError::InvalidCredential)?;
+    let name = credential.as_ptr();
     let lib = library()?;
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -167,7 +164,6 @@ fn transform(input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>, Error> {
         .as_micros()
         .try_into()
         .map_err(Error::internal)?;
-    let name = c"root-secret.cred".as_ptr();
     let mut output = ptr::null_mut();
     let mut len = 0;
     // SAFETY: These types match the checked systemd 252–255 headers.
