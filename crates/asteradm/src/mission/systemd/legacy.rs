@@ -17,7 +17,7 @@ use dlopen2::raw::Library;
 use goblin::elf::{Elf, sym::STB_GLOBAL};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::Error;
+use crate::{Error, error::SystemdError};
 
 #[repr(C)]
 union Id128 {
@@ -60,7 +60,7 @@ const ENCRYPT: &str = "encrypt_credential_and_warn";
 const DECRYPT: &str = "decrypt_credential_and_warn";
 
 fn check_abi(bytes: &[u8]) -> Result<(), Error> {
-    let elf = Elf::parse(bytes)?;
+    let elf = Elf::parse(bytes).map_err(|_| SystemdError::UnsupportedLibrary)?;
     // SD_SHARED is also used by incompatible releases. The dynamic symbol
     // table identifies functions but does not encode their C parameter types.
     if !matches!(
@@ -72,9 +72,7 @@ fn check_abi(bytes: &[u8]) -> Result<(), Error> {
                 | "libsystemd-shared-255.so"
         )
     ) {
-        return Err(
-            "unsupported systemd library. For 256+ check the credentials Varlink socket".into(),
-        );
+        return Err(SystemdError::UnsupportedLibrary.into());
     }
     for name in [ENCRYPT, DECRYPT] {
         if !elf.dynsyms.iter().any(|sym| {
@@ -83,7 +81,7 @@ fn check_abi(bytes: &[u8]) -> Result<(), Error> {
                 && sym.st_shndx != 0
                 && elf.dynstrtab.get_at(sym.st_name) == Some(name)
         }) {
-            return Err(format!("systemd library does not export {name}").into());
+            return Err(SystemdError::MissingSymbol(name).into());
         }
     }
     Ok(())
@@ -112,14 +110,14 @@ fn library() -> Result<Library, Error> {
                 continue;
             }
             if found.is_some() {
-                return Err("ambiguous systemd shared library".into());
+                return Err(SystemdError::AmbiguousLibrary.into());
             }
             found = Some(entry.path());
         }
     }
-    let path = found.ok_or("no supported systemd credentials library or Varlink socket")?;
+    let path = found.ok_or(SystemdError::MissingLibrary)?;
     if !rustix::process::geteuid().is_root() {
-        return Err("systemd 252–255 host credentials require root".into());
+        return Err(SystemdError::RootRequired.into());
     }
     let mut file = File::options()
         .read(true)
@@ -127,7 +125,7 @@ fn library() -> Result<Library, Error> {
         .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-        return Err("untrusted systemd shared library".into());
+        return Err(SystemdError::UntrustedLibrary.into());
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
@@ -136,7 +134,8 @@ fn library() -> Result<Library, Error> {
     Ok(Library::open_with_flags(
         format!("/proc/self/fd/{}", file.as_raw_fd()),
         Some(libc::RTLD_NOW | libc::RTLD_LOCAL),
-    )?)
+    )
+    .map_err(|_| SystemdError::UnsupportedLibrary)?)
 }
 
 pub(super) fn encrypt(seed: &[u8; 32]) -> Result<String, Error> {
@@ -147,13 +146,13 @@ pub(super) fn encrypt(seed: &[u8; 32]) -> Result<String, Error> {
 pub(super) fn decrypt(blob: &str, seed: &mut [u8; 32]) -> Result<(), Error> {
     let bytes = BASE64_STANDARD
         .decode(blob)
-        .map_err(|_| "invalid systemd credential")?;
+        .map_err(|_| SystemdError::InvalidCredential)?;
     if !bytes.starts_with(&HOST) {
-        return Err("expected a systemd host credential".into());
+        return Err(SystemdError::ExpectedHostCredential.into());
     }
     let data = transform(&bytes, false)?;
     if data.len() != seed.len() {
-        return Err("systemd returned an invalid mission root secret".into());
+        return Err(SystemdError::InvalidSecret.into());
     }
     seed.copy_from_slice(&data);
     Ok(())
@@ -163,9 +162,11 @@ pub(super) fn decrypt(blob: &str, seed: &mut [u8; 32]) -> Result<(), Error> {
 fn transform(input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>, Error> {
     let lib = library()?;
     let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)?
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(Error::internal)?
         .as_micros()
-        .try_into()?;
+        .try_into()
+        .map_err(Error::internal)?;
     let name = c"root-secret.cred".as_ptr();
     let mut output = ptr::null_mut();
     let mut len = 0;
@@ -173,7 +174,9 @@ fn transform(input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>, Error> {
     // The name and input live through the call. Null TPM arguments select no device.
     let status = unsafe {
         if encrypt {
-            let run: Encrypt = lib.symbol(ENCRYPT)?;
+            let run: Encrypt = lib
+                .symbol(ENCRYPT)
+                .map_err(|_| SystemdError::MissingSymbol(ENCRYPT))?;
             run(
                 Id128 { bytes: HOST },
                 name,
@@ -189,7 +192,9 @@ fn transform(input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>, Error> {
                 &mut len,
             )
         } else {
-            let run: Decrypt = lib.symbol(DECRYPT)?;
+            let run: Decrypt = lib
+                .symbol(DECRYPT)
+                .map_err(|_| SystemdError::MissingSymbol(DECRYPT))?;
             run(
                 name,
                 now,
@@ -203,7 +208,7 @@ fn transform(input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>, Error> {
         }
     };
     if status < 0 || output.is_null() {
-        return Err("systemd host credential operation failed".into());
+        return Err(SystemdError::HostOperationFailed.into());
     }
     // SAFETY: On success systemd transfers a malloc-owned buffer of len bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut(output.cast::<u8>(), len) };

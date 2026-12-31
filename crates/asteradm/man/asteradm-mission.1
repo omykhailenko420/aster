@@ -79,19 +79,34 @@ The ledger holds unencrypted administrative records.
 If you lose the ledger, recover it from backup.
 Initializing a new one cannot recover prior operations.
 .PP
-Initialization does not import past issuances.
-.B mission issue
-does not use the ledger yet.
+Initialization does not import earlier issuances.
+Do not restore an old backup over new issuances.
 .RE
 .PP
-.B issue MISSION_NAME \-\-storage MODE \-\-node LABEL \-\-grant GRANT... [\-\-root-secret PATH] \%[\-\-control-authority] [\-\-out PATH]
+.B issue MISSION_NAME \-\-storage MODE \-\-node LABEL \-\-grant GRANT... \-\-out PATH
+.B [\-\-authority PATH] [\-\-root-secret PATH] [\-\-control-authority]
+.B [\-\-replace-identity]
 .RS 4
-Create a node bundle using the root secret created by
-.BR "mission init" .
-Each run creates new node keys and a new UUID serial.
+Initialize the ledger once before issuing bundles.
+For a new label, reserve a UUID serial and create a node identity.
+It records that identity and the signed recipient registry together before
+writing the export. The ledger contains a digest of the bundle.
+It cannot recover the private bundle.
+.TP 4
+.B \-\-authority PATH
+Use the same authority directory as for ledger initialization.
 .TP 4
 .B \-\-node LABEL
-Node label shown in the result and used for the default output filename.
+Use one stable label per device. Repeat the request with the same label,
+grants and role to verify an existing export.
+Changing the output path alone cannot create a new identity.
+.TP 4
+.B \-\-replace-identity
+Create a new identity for an existing label, using a fresh export path.
+Use this for changed grants or a changed role.
+Retry a replacement with the same path, including the same working directory
+for relative paths. A different fresh path requests another replacement.
+The previous identity stays in the registry. Revoke it and rekey separately.
 .TP 4
 .B \-\-grant GRANT
 Repeat for each access grant. The format is
@@ -121,16 +136,25 @@ The admin node can revoke access, change scope epochs,
 and distribute new scope keys.
 .TP 4
 .B \-\-out PATH
-Write the plaintext bundle to this file with permissions 0600.
-The default is
-.B ./<LABEL>.bundle
-in the current directory.
+Choose a new file for the plaintext export (0600).
+On retry, check the original export against the recorded digest.
+With
+.BR \-\-json ,
+.B verified_existing
+is true for a successful retry.
+.PP
+If generation stopped before the authority recorded an outcome, preserve
+the ledger and investigate the operation before issuing again.
+If an export is missing or incomplete, restore a protected copy of the
+exact bundle and retry. If you cannot recover it, review possible delivery
+and revocation before authorizing a replacement.
 .PP
 .B Example
 .PP
 .nf
+asteradm mission init example \-\-storage systemd \-\-init-ledger
 asteradm mission issue example \-\-storage systemd \e
-  \-\-node node-1 \e
+  \-\-node node-1 \-\-out node-1.bundle \e
   \-\-grant 'member:team/alpha:1:telemetry,messages' \e
   \-\-grant 'relay:team/bravo:1'
 .fi

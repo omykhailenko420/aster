@@ -35,6 +35,9 @@ devenv shell
 `rust-analyzer` and `rust-src`. The shell runs `mise install` on entry. Run the
 same `mise run` commands below inside the shell.
 
+After editing `request.fbs`, run `flatc --rust request.fbs` in
+`crates/asteradm/src/mission/store` and commit the generated bindings.
+
 Entering the shell also installs Git pre-commit hooks. When a commit includes
 staged Rust files, the hooks use nightly Rust to run Clippy with all features
 and format the workspace with the import rules in [`rustfmt.toml`](rustfmt.toml). If

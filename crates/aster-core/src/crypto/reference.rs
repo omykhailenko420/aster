@@ -366,6 +366,7 @@ impl ScopeRekeyRecipient {
 
 #[derive(Clone, Eq, PartialEq)]
 struct RekeyCredential {
+    serial: Uuid,
     body: Vec<u8>,
     signature: HybridSignature,
 }
@@ -883,7 +884,8 @@ impl ReferenceProvisioner {
         &mut self,
         accesses: &[ProvisioningAccess],
     ) -> Result<ProvisioningBundle, EnvelopeError> {
-        self.issue(Uuid::new_v4(), accesses, false)
+        self.issue_with_serial(Uuid::new_v4(), accesses, false)
+            .map(|(_, bundle)| bundle)
     }
 
     /// Issues an explicitly privileged authority node capable of creating control notices.
@@ -891,7 +893,8 @@ impl ReferenceProvisioner {
         &mut self,
         accesses: &[ProvisioningAccess],
     ) -> Result<ProvisioningBundle, EnvelopeError> {
-        self.issue(Uuid::new_v4(), accesses, true)
+        self.issue_with_serial(Uuid::new_v4(), accesses, true)
+            .map(|(_, bundle)| bundle)
     }
 
     /// Resolves high-level recipient choices to opaque authority-issued credentials.
@@ -918,6 +921,13 @@ impl ReferenceProvisioner {
     /// signature, grant, secret, seed, or key.
     pub fn rekey_registry_recipient_nodes(&self) -> impl ExactSizeIterator<Item = NodeId> + '_ {
         self.issued_rekey_credentials.keys().copied()
+    }
+
+    /// Serial and node identity pairs for checking the authority's issuance records.
+    pub fn rekey_registry_entries(&self) -> impl ExactSizeIterator<Item = (Uuid, NodeId)> + '_ {
+        self.issued_rekey_credentials
+            .iter()
+            .map(|(id, c)| (c.serial, *id))
     }
 
     /// Exports the bounded public recipient registry as one authority-signed canonical artifact.
@@ -963,14 +973,64 @@ impl ReferenceProvisioner {
         Ok(encoded)
     }
 
-    fn issue(
+    /// Restore verified recipients into a fresh provisioner. The caller supplies
+    /// the minimum generation from its durable records.
+    pub fn import_rekey_registry(
+        &mut self,
+        encoded: &[u8],
+        minimum_generation: u64,
+    ) -> Result<u64, EnvelopeError> {
+        self.root.as_ref().ok_or_else(zeroized_service)?;
+        if !self.issued_rekey_credentials.is_empty() {
+            return Err(EnvelopeError("recipient registry already populated".into()));
+        }
+        let verified = verify_rekey_registry(
+            encoded,
+            minimum_generation,
+            &self.mission,
+            self.authority_id,
+            &self.authority_verifying_key,
+            &self.provider,
+        )?;
+        let mut serials = BTreeSet::new();
+        let mut recipients = BTreeMap::new();
+        for (node, credential) in verified.authenticated_credentials {
+            if !serials.insert(credential.serial) {
+                return Err(EnvelopeError("duplicate recipient serial".into()));
+            }
+            recipients.insert(
+                node,
+                RekeyCredential {
+                    serial: credential.serial,
+                    body: credential.body,
+                    signature: credential.signature,
+                },
+            );
+        }
+        self.issued_rekey_credentials = recipients;
+        Ok(verified.generation)
+    }
+
+    /// Issue once using a caller-reserved UUID v4. The caller must persist
+    /// the reservation before this call and retain the resulting identity.
+    pub fn issue_with_serial(
         &mut self,
         serial: Uuid,
         accesses: &[ProvisioningAccess],
         control_authority: bool,
-    ) -> Result<ProvisioningBundle, EnvelopeError> {
-        if serial.is_nil() || accesses.is_empty() {
+    ) -> Result<(NodeId, ProvisioningBundle), EnvelopeError> {
+        if serial.get_version_num() != 4
+            || serial.get_variant() != uuid::Variant::RFC4122
+            || accesses.is_empty()
+        {
             return Err(EnvelopeError("invalid node provisioning request".into()));
+        }
+        if self
+            .issued_rekey_credentials
+            .values()
+            .any(|c| c.serial == serial)
+        {
+            return Err(EnvelopeError("serial already issued".into()));
         }
         if self.issued_rekey_credentials.len() >= MAX_REKEY_REGISTRY_ENTRIES {
             return Err(EnvelopeError("rekey registry capacity exhausted".into()));
@@ -1075,11 +1135,12 @@ impl ReferenceProvisioner {
         self.issued_rekey_credentials.insert(
             identity,
             RekeyCredential {
+                serial,
                 body: credential_body,
                 signature: credential_signature.clone(),
             },
         );
-        Ok(ProvisioningBundle {
+        let bundle = ProvisioningBundle {
             mission: self.mission,
             authority_id: self.authority_id,
             authority_verifying_key: self.authority_verifying_key.clone(),
@@ -1090,7 +1151,8 @@ impl ReferenceProvisioner {
             control_route_key: Some(control_route_key),
             route_grants,
             content_grants,
-        })
+        };
+        Ok((identity, bundle))
     }
 
     /// Erases the issuing root and authority signing capability.
@@ -1108,6 +1170,7 @@ impl Drop for ReferenceProvisioner {
 
 #[derive(Clone)]
 struct Credential {
+    serial: Uuid,
     body: Vec<u8>,
     signature: HybridSignature,
     identity: NodeId,
@@ -1514,6 +1577,7 @@ impl ReferenceEnvelopeSealer {
         }
         let identity = hash_domain(NODE_ID_DOMAIN, &credential_body);
         let credential = Credential {
+            serial: bundle.serial,
             body: credential_body,
             signature: bundle.credential_signature.clone(),
             identity,
@@ -4428,6 +4492,7 @@ impl SessionEndpoint {
             return Err(authentication_failed());
         }
         let credential = Credential {
+            serial: bundle.serial,
             identity: hash_domain(NODE_ID_DOMAIN, &body),
             body,
             signature: bundle.credential_signature.clone(),
@@ -6612,6 +6677,7 @@ fn decode_credential(
     validate_kem_public_key(&kem_public_key)?;
     let identity = hash_domain(NODE_ID_DOMAIN, &body);
     Ok(Credential {
+        serial,
         body,
         signature,
         identity,
@@ -9093,6 +9159,27 @@ mod tests {
         let mut damaged = registry.clone();
         *damaged.last_mut().unwrap() ^= 1;
         assert!(verify(&damaged, 1).is_err());
+
+        let mut restored = ReferenceProvisioner::from_seed(seed).unwrap();
+        assert!(restored.import_rekey_registry(&damaged, 1).is_err());
+        assert_eq!(restored.import_rekey_registry(&registry, 1).unwrap(), 1);
+        let grants = [member_access(vec![0])];
+        assert!(
+            restored
+                .issue_with_serial(recipient.serial(), &grants, false)
+                .is_err()
+        );
+        let serial = Uuid::new_v4();
+        let (id, bundle) = restored.issue_with_serial(serial, &grants, true).unwrap();
+        assert_eq!(bundle.serial(), serial);
+        assert_eq!(id, bundle_identity(&bundle));
+        assert!(restored.import_rekey_registry(&registry, 1).is_err());
+        assert_eq!(
+            verify(&restored.export_rekey_registry().unwrap(), 2)
+                .unwrap()
+                .generation,
+            2
+        );
     }
 
     #[test]

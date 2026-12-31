@@ -28,7 +28,8 @@ env PATH="" /usr/local/bin/asteradm mission issue demo --storage systemd \
 
 head -c 32 /dev/urandom >/tmp/fixture
 systemd-creds encrypt --with-key=host --name=root-secret.cred /tmp/fixture /tmp/fixture.cred
-asteradm mission issue demo --storage systemd --root-secret /tmp/fixture.cred \
+asteradm mission init other --storage systemd --init-ledger --root-secret /tmp/fixture.cred
+asteradm mission issue other --storage systemd --root-secret /tmp/fixture.cred \
     --node two --grant relay:team:1 --out /tmp/two.bundle
 test -s /tmp/one.bundle
 test -s /tmp/two.bundle

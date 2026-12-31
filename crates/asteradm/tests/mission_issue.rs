@@ -28,8 +28,26 @@ impl Temp {
         );
         let seed = Zeroizing::new(result.stdout);
         assert_eq!(seed.len(), 32);
-        fs::create_dir(self.0.join("authority")).unwrap();
-        fs::write(self.0.join("authority/seed"), &*seed).unwrap();
+        let dir = self.0.join("authority");
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        fs::write(dir.join("seed"), &*seed).unwrap();
+        assert_success(
+            Command::new(env!("CARGO_BIN_EXE_asteradm"))
+                .args([
+                    "mission",
+                    "init",
+                    "sample",
+                    "--storage",
+                    "none",
+                    "--init-ledger",
+                    "--authority",
+                ])
+                .arg(&dir)
+                .arg("--root-secret")
+                .arg(dir.join("seed"))
+                .output()
+                .unwrap(),
+        );
     }
 
     fn issue(&self, node: &str, out: &str) -> Command {
@@ -47,20 +65,14 @@ impl Temp {
                 "--root-secret",
             ])
             .arg(self.0.join("authority/seed"))
+            .arg("--authority")
+            .arg(self.0.join("authority"))
             .args(["--node", node, "--out"])
             .arg(self.0.join(out));
         for grant in grants {
             command.args(["--grant", grant]);
         }
         command
-    }
-    fn limited(&self, command: &Command) -> Command {
-        let mut limited = Command::new("sh");
-        limited
-            .args(["-c", "ulimit -f 0; trap '' XFSZ; exec \"$@\"", "sh"])
-            .arg(command.get_program())
-            .args(command.get_args());
-        limited
     }
 }
 impl Drop for Temp {
@@ -127,6 +139,8 @@ fn issue_uses_root_secret_file_override() {
                 "none",
                 "--root-secret",
                 "custom.cred",
+                "--authority",
+                "authority",
             ])
             .args([
                 "--node",
@@ -143,12 +157,19 @@ fn issue_uses_root_secret_file_override() {
 }
 
 #[test]
-fn repeated_labels_accept_different_grants() {
+fn changed_grants_require_replacement() {
     let temp = Temp::new();
     temp.init();
-    for (out, grant) in [("one", "relay:team/alpha:1"), ("two", "relay:team/bravo:2")] {
-        assert_success(temp.issue_grants("node", out, &[grant]).output().unwrap());
-    }
+    assert_success(
+        temp.issue_grants("node", "one", &["relay:team/alpha:1"])
+            .output()
+            .unwrap(),
+    );
+    let mut next = temp.issue_grants("node", "two", &["relay:team/bravo:2"]);
+    assert!(!next.output().unwrap().status.success());
+    next.arg("--replace-identity");
+    assert_success(next.output().unwrap());
+    assert_success(next.output().unwrap());
     assert!(open(&temp, "one").can_route_event(&Scope::new("team/alpha").unwrap(), 1));
     let two = open(&temp, "two");
     assert!(two.can_route_event(&Scope::new("team/bravo").unwrap(), 2));
@@ -156,93 +177,64 @@ fn repeated_labels_accept_different_grants() {
 }
 
 #[test]
-fn concurrent_processes_create_distinct_bundles() {
+fn concurrent_processes_issue_one_identity_per_label() {
     let temp = Temp::new();
     temp.init();
-    let mut children = Vec::new();
-    for (node, out) in [("same", "a"), ("same", "b"), ("other", "c"), ("third", "d")] {
-        children.push(
-            temp.issue(node, out)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::inherit())
-                .spawn()
-                .unwrap(),
-        );
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let succeeded = loop {
-        let statuses = children
-            .iter_mut()
-            .map(|child| child.try_wait().unwrap())
-            .collect::<Vec<_>>();
-        if statuses.iter().all(Option::is_some) {
-            break statuses.iter().all(|status| status.unwrap().success());
-        }
-        if std::time::Instant::now() >= deadline {
-            break false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    };
-    for child in &mut children {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    assert!(succeeded);
-    let identities = ["a", "b", "c", "d"].map(|name| open(&temp, name).identity());
-    assert_eq!(
-        identities
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len(),
-        4
-    );
+    let children = ["a", "b"].map(|out| {
+        temp.issue("same", out)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    });
+    let results = children.map(|mut child| child.wait().unwrap().success());
+    assert_ne!(results[0], results[1]);
+    assert_ne!(temp.0.join("a").exists(), temp.0.join("b").exists());
 }
 
 #[test]
-fn output_failure_and_existing_output_leave_authority_unchanged() {
+fn retries_verify_the_original_export_or_stop() {
     let temp = Temp::new();
     temp.init();
-    let seed = fs::read(temp.0.join("authority/seed")).unwrap();
+    let mut issue = temp.issue("node", "out");
+    issue.arg("--json");
+    let run = |cmd: &mut Command| -> serde_json::Value {
+        serde_json::from_slice(&assert_success(cmd.output().unwrap()).stdout).unwrap()
+    };
+    let first = run(&mut issue);
+    assert_eq!(first["verified_existing"], false);
+    let retry = run(&mut issue);
+    assert_eq!(retry["serial"], first["serial"]);
+    assert_eq!(retry["verified_existing"], true);
     assert!(
         !temp
-            .issue("node", "missing/out")
+            .issue("node", "different")
             .output()
             .unwrap()
             .status
             .success()
     );
-    assert!(
-        !temp
-            .limited(&temp.issue("node", "partial"))
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    private(&temp.0.join("partial"));
-    assert_eq!(fs::metadata(temp.0.join("partial")).unwrap().len(), 0);
-    assert!(
-        !temp
-            .issue("node", "partial")
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    assert_success(temp.issue("node", "success").output().unwrap());
-    open(&temp, "success");
-    let before = Zeroizing::new(fs::read(temp.0.join("success")).unwrap());
-    assert!(
-        !temp
-            .issue("different-node", "success")
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    assert!(before.as_slice() == fs::read(temp.0.join("success")).unwrap());
-    assert!(seed == fs::read(temp.0.join("authority/seed")).unwrap());
-    assert_eq!(fs::read_dir(temp.0.join("authority")).unwrap().count(), 1);
+    assert!(!temp.0.join("different").exists());
+    let out = temp.0.join("out");
+    fs::write(&out, b"partial").unwrap();
+    assert!(!issue.output().unwrap().status.success());
+    assert_eq!(fs::read(&out).unwrap(), b"partial");
+    fs::remove_file(&out).unwrap();
+    assert!(!issue.output().unwrap().status.success());
+    assert!(!out.exists());
+}
+
+#[test]
+fn missing_ledger_and_wrong_authority_block_issuance() {
+    let temp = Temp::new();
+    temp.init();
+    let authority = temp.0.join("authority");
+    fs::write(authority.join("seed"), [2; 32]).unwrap();
+    assert!(!temp.issue("node", "out").output().unwrap().status.success());
+    fs::rename(authority.join("authority.redb"), authority.join("saved")).unwrap();
+    assert!(!temp.issue("node", "out").output().unwrap().status.success());
+    assert!(!authority.join("authority.redb").exists());
+    assert!(!temp.0.join("out").exists());
 }
 
 #[test]
@@ -322,14 +314,18 @@ fn open(temp: &Temp, name: &str) -> ReferenceEnvelopeSealer {
 }
 
 #[test]
-fn repeated_label_creates_fresh_bundle_and_uuid() {
+fn explicit_replacements_keep_prior_exports_and_use_fresh_serials() {
     let temp = Temp::new();
     temp.init();
     let seed = fs::read(temp.0.join("authority/seed")).unwrap();
     let mut serials = std::collections::BTreeSet::new();
     let mut identities = std::collections::BTreeSet::new();
     for out in ["one.bundle", "two.bundle", "three.bundle"] {
-        assert_success(temp.issue("same-node", out).output().unwrap());
+        let mut issue = temp.issue("same-node", out);
+        if !serials.is_empty() {
+            issue.arg("--replace-identity");
+        }
+        assert_success(issue.output().unwrap());
         let bytes = Zeroizing::new(fs::read(temp.0.join(out)).unwrap());
         let bundle = ProvisioningBundle::from_bytes(&bytes).unwrap();
         let serial = bundle.serial();
@@ -338,7 +334,7 @@ fn repeated_label_creates_fresh_bundle_and_uuid() {
         assert!(identities.insert(ReferenceEnvelopeSealer::open(bundle).unwrap().identity()));
     }
     assert!(seed == fs::read(temp.0.join("authority/seed")).unwrap());
-    assert_eq!(fs::read_dir(temp.0.join("authority")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(temp.0.join("authority")).unwrap().count(), 2);
 }
 
 fn assert_success(output: std::process::Output) -> std::process::Output {

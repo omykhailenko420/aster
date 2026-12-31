@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use varlink::{Connection, MethodCall};
 use zeroize::Zeroizing;
 
-use crate::Error;
+use crate::{Error, error::SystemdError};
 
 mod legacy;
 
@@ -33,7 +33,7 @@ impl SystemdStorage<'_> {
             Mode::empty(),
         )?);
         match statat(&directory, NAME, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(_) => return Err("root-secret.cred already exists".into()),
+            Ok(_) => return Err(Error::AlreadyExists(NAME)),
             Err(rustix::io::Errno::NOENT) => (),
             Err(error) => return Err(error.into()),
         }
@@ -53,7 +53,7 @@ impl SystemdStorage<'_> {
         })();
         if result.is_err() {
             rustix::fs::unlinkat(&directory, NAME, AtFlags::empty())
-                .map_err(|_| "initialization failed and the partial file could not be removed")?;
+                .map_err(|_| SystemdError::CleanupFailed)?;
             directory.sync_all()?;
         }
         result
@@ -74,7 +74,7 @@ impl SystemdStorage<'_> {
         let mut blob = String::new();
         file.take(1024 * 1024 + 1).read_to_string(&mut blob)?;
         if blob.len() > 1024 * 1024 {
-            return Err("systemd credential is too large".into());
+            return Err(SystemdError::CredentialTooLarge.into());
         }
         blob.retain(|c| !c.is_ascii_whitespace());
         if cfg!(target_os = "linux") && !Path::new(self.socket).try_exists()? {
@@ -86,20 +86,20 @@ impl SystemdStorage<'_> {
             "data",
         )?);
         if BASE64_STANDARD.decode_slice(data.as_bytes(), seed) != Ok(seed.len()) {
-            return Err("systemd returned an invalid mission root secret".into());
+            return Err(SystemdError::InvalidSecret.into());
         }
         Ok(())
     }
 
     fn call(&self, method: &'static str, params: Value, output: &str) -> Result<String, Error> {
         let connection = Connection::with_address(&format!("unix:{}", self.socket))
-            .map_err(|_| "systemd credentials Varlink service unavailable")?;
+            .map_err(|_| SystemdError::Unavailable)?;
         let mut reply = MethodCall::<_, Value, varlink::Error>::new(connection, method, params)
             .call()
-            .map_err(|_| format!("{method} failed"))?;
+            .map_err(|_| SystemdError::CallFailed(method))?;
         match reply.get_mut(output).map(Value::take) {
             Some(Value::String(value)) if !value.is_empty() => Ok(value),
-            _ => Err(format!("{method} returned an invalid response").into()),
+            _ => Err(SystemdError::InvalidResponse(method).into()),
         }
     }
 }

@@ -20,11 +20,13 @@ compatibility matrix format.
 ### Added
 
 - Use `asteradm mission init --init-ledger` to create an empty authority ledger
-  for an existing mission. `mission issue` does not record issuances yet.
+  for an existing mission.
 - Add user-specific default paths and `--system` for configuration, keys, missions, and client data.
 - Add `asterctl mission list` to show the loaded mission.
 - Add `asteradm node inspect` to show existing node database statistics
-- Add `asteradm mission issue` to create fresh node bundles with explicit grants and UUID serials, saved to `./<LABEL>.bundle` by default.
+- Require an initialized ledger and `--out PATH` for `asteradm mission issue`.
+  Retry by node label to verify an export. Use `--replace-identity` with a new
+  export path to issue another identity. Revoke prior credentials separately.
 - Add an opt-in Kubernetes build of the agent image that accepts read-only
   Secret mounts and uses the existing credential generation checks.
 - Publish versioned AMD64 and ARM64 UDS agent images from GitHub Actions and

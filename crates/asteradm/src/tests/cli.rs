@@ -3,28 +3,21 @@ use super::*;
 #[test]
 fn issue_node_labels_follow_ascii_name_rules() {
     let check = |label: &str, valid: bool| {
-        for output in [None, Some("custom.bundle")] {
-            let mut args = vec![
-                "asteradm",
-                "mission",
-                "issue",
-                "--storage",
-                "systemd",
-                "sample",
-                "--grant",
-                "relay:team:1",
-            ];
-            let node = format!("--node={label}");
-            args.push(&node);
-            if let Some(path) = output {
-                args.extend(["--out", path]);
-            }
-            assert_eq!(
-                Cli::try_parse_from(args).is_ok(),
-                valid,
-                "label {label:?}, output {output:?}"
-            );
-        }
+        let node = format!("--node={label}");
+        let args = [
+            "asteradm",
+            "mission",
+            "issue",
+            "--storage",
+            "systemd",
+            "sample",
+            "--grant",
+            "relay:team:1",
+            "--out",
+            "bundle",
+            &node,
+        ];
+        assert_eq!(Cli::try_parse_from(args).is_ok(), valid, "label {label:?}");
     };
     for label in ["a", "Z", "0", "node-1.example", "A..--", &"a".repeat(1024)] {
         check(label, true);
@@ -66,7 +59,9 @@ fn mission_names_are_required_single_components() {
                 "--node",
                 "n",
                 "--grant",
-                "relay:team:1"
+                "relay:team:1",
+                "--out",
+                "bundle"
             ])
             .is_ok()
         );
@@ -88,7 +83,9 @@ fn mission_names_are_required_single_components() {
             "--node",
             "n",
             "--grant",
-            "relay:team:1"
+            "relay:team:1",
+            "--out",
+            "bundle"
         ])
         .is_err()
     );
