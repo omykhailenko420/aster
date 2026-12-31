@@ -60,6 +60,33 @@ pub(super) fn decode(bytes: &[u8]) -> Result<fb::IssuanceRequest<'_>, Error> {
     Ok(request)
 }
 
+pub(super) fn format_grants(request: &fb::IssuanceRequest<'_>) -> Vec<String> {
+    request
+        .grants()
+        .iter()
+        .map(|grant| {
+            let kind = match grant.kind() {
+                GrantKind::Member => "member",
+                GrantKind::Relay => "relay",
+                GrantKind::ContentOnly => "content-only",
+                _ => unreachable!(),
+            };
+            let epochs = grant
+                .epochs()
+                .iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut text = format!("{kind}:{}:{epochs}", grant.scope());
+            if !grant.topics().is_empty() {
+                text.push(':');
+                text.push_str(&grant.topics().iter().collect::<Vec<_>>().join(","));
+            }
+            text
+        })
+        .collect()
+}
+
 #[test]
 fn round_trip_and_reject_truncated_request() {
     let grants = crate::mission::issue::parse_grants(&["member:team:2,1:t".into()]).unwrap();

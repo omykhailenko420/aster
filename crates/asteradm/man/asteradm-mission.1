@@ -17,6 +17,8 @@ Then use
 .B mission issue
 to create node bundles with the required permissions.
 Both commands require a mission name and an explicit storage choice.
+For status, abandonment and cleanup, use the same account and authority
+directory. These commands read the ledger without opening the root secret.
 .TP
 .B \-\-storage none
 Root secret generation writes exactly 32 raw bytes to standard output.
@@ -91,7 +93,11 @@ Initialize the ledger once before issuing bundles.
 For a new label, reserve a UUID serial and create a node identity.
 It records that identity and the signed recipient registry together before
 writing the export. The ledger contains a digest of the bundle.
-It cannot recover the private bundle.
+With systemd, the authority also saves an encrypted recovery copy in
+.B pending/SERIAL.cred
+under the authority directory. Reserve this directory for recovery copies.
+With external storage, keep your own protected copy of the bundle.
+The ledger alone cannot recover the private bundle.
 .TP 4
 .B \-\-authority PATH
 Use the same authority directory as for ledger initialization.
@@ -137,17 +143,25 @@ and distribute new scope keys.
 .TP 4
 .B \-\-out PATH
 Choose a new file for the plaintext export (0600).
-On retry, check the original export against the recorded digest.
+To retry, repeat the request with the original output path.
+If the file exists, the command compares its contents to the recorded digest.
+If the file differs, preserve it for investigation. The command refuses
+to overwrite it. After you resolve the conflict, move the file out of
+the way before you retry.
+.PP
+If the export is missing, use the same systemd account and host to recover
+the original bundle. The command checks the digest before writing the file.
+With external storage, restore the exact export from your backup and retry.
+If you cannot recover the original bundle, review possible delivery and
+revocation before you authorize a replacement.
+.PP
 With
 .BR \-\-json ,
 .B verified_existing
-is true for a successful retry.
-.PP
-If generation stopped before the authority recorded an outcome, preserve
-the ledger and investigate the operation before issuing again.
-If an export is missing or incomplete, restore a protected copy of the
-exact bundle and retry. If you cannot recover it, review possible delivery
-and revocation before authorizing a replacement.
+means that the existing file matched the record.
+.B recovered
+means that the command wrote the original bytes from a recovery copy.
+Neither result confirms delivery or installation.
 .PP
 .B Example
 .PP
@@ -159,6 +173,56 @@ asteradm mission issue example \-\-storage systemd \e
   \-\-grant 'relay:team/bravo:1'
 .fi
 .RE
+.SH RECOVERY
+Use
+.B \-\-authority PATH
+if you chose a custom authority directory. Protect status output because
+it includes membership and access information.
+.TP
+.B status MISSION_NAME \-\-node LABEL
+Show the latest operation, serial, grants, control role, identity if known,
+and the next recovery step. File presence does not prove that the
+recovery copy is intact.
+.PP
+If the state is
+.BR reserved ,
+repeat the issue command. If it is
+.BR generating ,
+investigate the interruption. The command cannot reproduce a random
+identity from a serial.
+For
+.BR staging ,
+the ledger contains the expected digest. Retry with systemd to complete
+issuance from the encrypted copy. If the copy is missing or damaged,
+restore it from backup or review the operation for abandonment.
+.PP
+For
+.BR issued ,
+the authority recorded the identity and signed registry.
+For
+.BR exported ,
+the authority also confirmed a local export. Repeat the issue command
+to recover a missing export or to check an existing one.
+.TP
+.B abandon MISSION_NAME \-\-node LABEL \-\-serial UUID
+After you investigate an unfinished operation, supply the serial from
+.BR status .
+The command retires that serial and keeps the history. It refuses an
+issued or exported operation. Abandonment does not revoke credentials.
+For a new authorized request after abandonment, choose a fresh path.
+If you abandoned a replacement, repeat
+.BR \-\-replace\-identity .
+.TP
+.B cleanup MISSION_NAME \-\-force
+Before cleanup, make sure that you no longer need any recovery copy.
+This command removes all tracked encrypted copies for the mission,
+including copies for unfinished operations. It reports how many it removed
+before a confirmed export. If cleanup stops partway through, correct the
+error and repeat the command.
+.PP
+Cleanup preserves the root secret, issuance history, recipient registry and
+plaintext exports. It does not remove backups, erase physical media or
+revoke access.
 .SH SEE ALSO
 .BR asteradm (1),
 .BR systemd-creds (1)

@@ -10,6 +10,19 @@
 - `mission` — manage a mission authority.
   - `init` — generate a mission root secret or use `--init-ledger` to create an empty ledger for an existing authority.
   - `issue` — record issuance and export a bundle with `--out`. Repeat a label to verify the export or use `--replace-identity` with a fresh path.
+  - `status` shows the latest issuance for a node and the next recovery step.
+  - `abandon` retires an unfinished serial after operator review.
+  - `cleanup --force` removes all encrypted recovery copies for a mission.
+
+## Recovery
+
+With systemd, repeat the original `mission issue` command to recover a missing
+export from its encrypted copy. With `--storage none`, restore your protected
+backup first. A retry never overwrites a conflicting file.
+
+Use `asteradm mission status demo --node node-1` to inspect an interruption.
+See the mission manual before you abandon an operation or remove recovery
+copies. Set `RUST_LOG=asteradm=info` to log mission operations to stderr.
 
 ## Build
 

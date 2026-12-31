@@ -1011,6 +1011,42 @@ impl ReferenceProvisioner {
         Ok(verified.generation)
     }
 
+    /// Restore one authenticated recipient after interrupted issuance. The caller
+    /// must match the exact bundle digest and reservation against its ledger first.
+    pub fn restore_issued_bundle(
+        &mut self,
+        bundle: ProvisioningBundle,
+        expected_serial: Uuid,
+        expected_node: NodeId,
+    ) -> Result<(), EnvelopeError> {
+        self.root.as_ref().ok_or_else(zeroized_service)?;
+        if bundle.mission != self.mission
+            || bundle.authority_id != self.authority_id
+            || bundle.serial != expected_serial
+            || self.issued_rekey_credentials.len() >= MAX_REKEY_REGISTRY_ENTRIES
+            || self.issued_rekey_credentials.contains_key(&expected_node)
+            || self
+                .issued_rekey_credentials
+                .values()
+                .any(|c| c.serial == expected_serial)
+        {
+            return Err(authentication_failed());
+        }
+        let verified = ReferenceEnvelopeSealer::open(bundle)?;
+        if verified.identity() != expected_node {
+            return Err(authentication_failed());
+        }
+        self.issued_rekey_credentials.insert(
+            expected_node,
+            RekeyCredential {
+                serial: expected_serial,
+                body: verified.credential.body.clone(),
+                signature: verified.credential.signature.clone(),
+            },
+        );
+        Ok(())
+    }
+
     /// Issue once using a caller-reserved UUID v4. The caller must persist
     /// the reservation before this call and retain the resulting identity.
     pub fn issue_with_serial(
@@ -9173,6 +9209,25 @@ mod tests {
         let (id, bundle) = restored.issue_with_serial(serial, &grants, true).unwrap();
         assert_eq!(bundle.serial(), serial);
         assert_eq!(id, bundle_identity(&bundle));
+        let mut recovery = ReferenceProvisioner::from_seed(seed).unwrap();
+        let encoded = zeroize::Zeroizing::new(bundle.to_bytes().unwrap());
+        let copy = || ProvisioningBundle::from_bytes(&encoded).unwrap();
+        assert!(
+            recovery
+                .restore_issued_bundle(copy(), recipient.serial(), id)
+                .is_err()
+        );
+        assert!(
+            recovery
+                .restore_issued_bundle(copy(), serial, recipient_id)
+                .is_err()
+        );
+        recovery.restore_issued_bundle(copy(), serial, id).unwrap();
+        assert!(recovery.restore_issued_bundle(bundle, serial, id).is_err());
+        assert_eq!(
+            recovery.rekey_registry_entries().collect::<Vec<_>>(),
+            [(serial, id)]
+        );
         assert!(restored.import_rekey_registry(&registry, 1).is_err());
         assert_eq!(
             verify(&restored.export_rekey_registry().unwrap(), 2)

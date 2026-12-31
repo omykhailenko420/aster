@@ -19,6 +19,12 @@ compatibility matrix format.
 
 ### Added
 
+- Recover missing `asteradm mission issue` exports from encrypted systemd
+  copies. With `--storage none`, keep your own protected backup.
+- Use `asteradm mission status` to inspect an operation and `mission abandon`
+  to retire an unfinished serial. Use `mission cleanup --force` to remove
+  all encrypted recovery copies for the mission.
+- Set `RUST_LOG=asteradm=info` to log mission operations to standard error.
 - Use `asteradm mission init --init-ledger` to create an empty authority ledger
   for an existing mission.
 - Add user-specific default paths and `--system` for configuration, keys, missions, and client data.
