@@ -1,6 +1,9 @@
-#![cfg(target_os = "linux")]
-
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::PathBuf,
+    process::Command,
+};
 
 use aster_mesh::{ProvisioningBundle, ReferenceEnvelopeSealer, Scope, Topic};
 use zeroize::Zeroizing;
@@ -11,17 +14,22 @@ impl Temp {
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).unwrap();
         let path = std::env::temp_dir().join(format!("asteradm-issue-{:x?}", random));
-        fs::create_dir(&path).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         Self(path)
     }
     fn init(&self) {
-        assert_success(
+        let result = assert_success(
             Command::new(env!("CARGO_BIN_EXE_asteradm"))
-                .args(["mission", "init", "sample", "--authority"])
-                .arg(self.0.join("authority"))
+                .args(["mission", "init", "sample", "--storage", "none"])
+                .env_remove("HOME")
+                .env_remove("XDG_DATA_HOME")
                 .output()
                 .unwrap(),
         );
+        let seed = Zeroizing::new(result.stdout);
+        assert_eq!(seed.len(), 32);
+        fs::create_dir(self.0.join("authority")).unwrap();
+        fs::write(self.0.join("authority/seed"), &*seed).unwrap();
     }
 
     fn issue(&self, node: &str, out: &str) -> Command {
@@ -30,8 +38,15 @@ impl Temp {
     fn issue_grants(&self, node: &str, out: &str, grants: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_asteradm"));
         command
-            .args(["mission", "issue", "sample", "--root-secret"])
-            .arg(self.0.join("authority/root-secret.cred"))
+            .args([
+                "mission",
+                "issue",
+                "sample",
+                "--storage",
+                "none",
+                "--root-secret",
+            ])
+            .arg(self.0.join("authority/seed"))
             .args(["--node", node, "--out"])
             .arg(self.0.join(out));
         for grant in grants {
@@ -100,15 +115,19 @@ fn grants_and_control_authority_match_request() {
 fn issue_uses_root_secret_file_override() {
     let temp = Temp::new();
     temp.init();
-    fs::rename(
-        temp.0.join("authority/root-secret.cred"),
-        temp.0.join("custom.cred"),
-    )
-    .unwrap();
+    fs::rename(temp.0.join("authority/seed"), temp.0.join("custom.cred")).unwrap();
     assert_success(
         Command::new(env!("CARGO_BIN_EXE_asteradm"))
             .current_dir(&temp.0)
-            .args(["mission", "issue", "sample", "--root-secret", "custom.cred"])
+            .args([
+                "mission",
+                "issue",
+                "sample",
+                "--storage",
+                "none",
+                "--root-secret",
+                "custom.cred",
+            ])
             .args([
                 "--node",
                 "node",
@@ -183,7 +202,7 @@ fn concurrent_processes_create_distinct_bundles() {
 fn output_failure_and_existing_output_leave_authority_unchanged() {
     let temp = Temp::new();
     temp.init();
-    let seed = fs::read(temp.0.join("authority/root-secret.cred")).unwrap();
+    let seed = fs::read(temp.0.join("authority/seed")).unwrap();
     assert!(
         !temp
             .issue("node", "missing/out")
@@ -222,7 +241,7 @@ fn output_failure_and_existing_output_leave_authority_unchanged() {
             .success()
     );
     assert!(before.as_slice() == fs::read(temp.0.join("success")).unwrap());
-    assert!(seed == fs::read(temp.0.join("authority/root-secret.cred")).unwrap());
+    assert!(seed == fs::read(temp.0.join("authority/seed")).unwrap());
     assert_eq!(fs::read_dir(temp.0.join("authority")).unwrap().count(), 1);
 }
 
@@ -243,37 +262,46 @@ fn creates_private_output() {
     open(&temp, "bundle");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn issue_resolves_default_root_secret() {
+fn systemd_round_trip_uses_the_default_mission_directory() {
+    if !std::path::Path::new("/run/systemd/io.systemd.Credentials").exists() {
+        return;
+    }
     for data_home in [None, Some(""), Some("data")] {
         let temp = Temp::new();
         let data = match data_home {
             Some("data") => temp.0.join("data"),
             _ => temp.0.join(".local/share"),
         };
-        assert_success(
-            Command::new(env!("CARGO_BIN_EXE_asteradm"))
-                .args(["mission", "init", "sample", "--authority"])
-                .arg(data.join("aster/missions/sample"))
-                .output()
-                .unwrap(),
+        let command = |action: &str| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_asteradm"));
+            cmd.args(["mission", action, "sample", "--storage", "systemd"])
+                .env("PATH", "")
+                .env_remove("XDG_DATA_HOME")
+                .env("HOME", &temp.0);
+            if let Some(value) = data_home {
+                cmd.env(
+                    "XDG_DATA_HOME",
+                    if value.is_empty() {
+                        std::path::Path::new("")
+                    } else {
+                        &data
+                    },
+                );
+            }
+            cmd
+        };
+        assert_success(command("init").output().unwrap());
+        let directory = data.join("aster/missions/sample");
+        private(&directory.join("root-secret.cred"));
+        assert_eq!(
+            fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+            0o700
         );
-        let mut command = Command::new(env!("CARGO_BIN_EXE_asteradm"));
-        command.env_remove("XDG_DATA_HOME").env("HOME", &temp.0);
-        match data_home {
-            None => (),
-            Some("") => {
-                command.env("XDG_DATA_HOME", "");
-            }
-            _ => {
-                command.env("XDG_DATA_HOME", &data);
-            }
-        }
+        let mut command = command("issue");
         command
             .args([
-                "mission",
-                "issue",
-                "sample",
                 "--node",
                 "default",
                 "--grant",
@@ -295,7 +323,7 @@ fn open(temp: &Temp, name: &str) -> ReferenceEnvelopeSealer {
 fn repeated_label_creates_fresh_bundle_and_uuid() {
     let temp = Temp::new();
     temp.init();
-    let seed = fs::read(temp.0.join("authority/root-secret.cred")).unwrap();
+    let seed = fs::read(temp.0.join("authority/seed")).unwrap();
     let mut serials = std::collections::BTreeSet::new();
     let mut identities = std::collections::BTreeSet::new();
     for out in ["one.bundle", "two.bundle", "three.bundle"] {
@@ -307,7 +335,7 @@ fn repeated_label_creates_fresh_bundle_and_uuid() {
         assert!(serials.insert(serial));
         assert!(identities.insert(ReferenceEnvelopeSealer::open(bundle).unwrap().identity()));
     }
-    assert!(seed == fs::read(temp.0.join("authority/root-secret.cred")).unwrap());
+    assert!(seed == fs::read(temp.0.join("authority/seed")).unwrap());
     assert_eq!(fs::read_dir(temp.0.join("authority")).unwrap().count(), 1);
 }
 
@@ -322,22 +350,13 @@ fn assert_success(output: std::process::Output) -> std::process::Output {
 }
 
 #[test]
-fn unavailable_elevation_preserves_authority_and_output() {
-    assert!(!rustix::process::geteuid().is_root());
+fn invalid_seed_length_leaves_no_output() {
     let temp = Temp::new();
     fs::create_dir(temp.0.join("authority")).unwrap();
-    fs::write(temp.0.join("authority/root-secret.cred"), b"unchanged").unwrap();
-    let seed = fs::read(temp.0.join("authority/root-secret.cred")).unwrap();
-    let output = temp.0.join("rejected");
-    let result = Command::new(env!("CARGO_BIN_EXE_asteradm"))
-        .env("PATH", "")
-        .args(["mission", "issue", "sample", "--root-secret"])
-        .arg(temp.0.join("authority/root-secret.cred"))
-        .args(["--node", "node", "--grant", "relay:team/alpha:1", "--out"])
-        .arg(&output)
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    assert!(!output.exists());
-    assert!(seed == fs::read(temp.0.join("authority/root-secret.cred")).unwrap());
+    for len in [31, 33] {
+        fs::write(temp.0.join("authority/seed"), vec![0; len]).unwrap();
+        let result = temp.issue("node", "rejected").output().unwrap();
+        assert!(!result.status.success());
+        assert!(!temp.0.join("rejected").exists());
+    }
 }

@@ -1,62 +1,53 @@
 use std::{
-    fs::{DirBuilder, File},
-    io::Write,
-    os::unix::fs::DirBuilderExt,
+    fs::File,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
-use rustix::fs::{AtFlags, Mode, OFlags, open, openat, statat};
+use rustix::fs::{Mode, OFlags, open};
 use zeroize::Zeroizing;
 
-use crate::{Error, cli::MissionCommand};
+use crate::{
+    Error,
+    cli::{MissionCommand, Storage},
+};
 
 mod issue;
+#[cfg(any(target_os = "linux", test))]
+mod systemd;
 
 pub(crate) fn run(
     command: MissionCommand,
     json: bool,
     paths: aster_mesh::paths::Paths,
 ) -> Result<String, Error> {
-    let path = match &command {
+    match command {
         MissionCommand::Init {
+            storage,
             authority,
             mission_name,
-        } => match authority {
-            Some(path) => path.clone(),
-            None => paths.mission_directory(mission_name)?,
-        },
+        } => storage.init(paths, &mission_name, authority, json),
         MissionCommand::Issue {
-            root_secret,
+            storage,
             mission_name,
-            ..
-        } => match root_secret {
-            Some(path) => path.clone(),
-            None => paths
-                .mission_directory(mission_name)?
-                .join("root-secret.cred"),
-        },
-    };
-    let path = std::path::absolute(path)?;
-    match command {
-        MissionCommand::Init { .. } => {
-            init(&path)?;
-            let display = path.to_string_lossy();
-            if json {
-                Ok(format!("{}\n", serde_json::json!({"authority": display})))
-            } else {
-                Ok(format!("Created mission authority at {display}\n"))
-            }
-        }
-        MissionCommand::Issue {
+            root_secret,
             node,
             grants,
             control_authority,
             out,
-            ..
         } => {
+            #[cfg(not(any(target_os = "linux", test)))]
+            let _ = mission_name;
+            let path = match (storage, root_secret) {
+                (_, Some(path)) => path,
+                #[cfg(any(target_os = "linux", test))]
+                (Storage::Systemd, None) => {
+                    paths.mission_directory(&mission_name)?.join(systemd::NAME)
+                }
+                (Storage::None, None) => return Err("--storage none requires --root-secret".into()),
+            };
             let out = issue_output_path(&node, out);
-            let serial = issue::issue(&path, &node, &grants, control_authority, &out)?;
+            let serial = issue::issue(storage, &path, &grants, control_authority, &out)?;
             let display = out.to_string_lossy();
             if json {
                 Ok(format!(
@@ -76,93 +67,67 @@ fn issue_output_path(node: &str, out: Option<PathBuf>) -> PathBuf {
     out.unwrap_or_else(|| PathBuf::from(format!("./{node}.bundle")))
 }
 
-fn init(path: &Path) -> Result<(), Error> {
-    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-    let directory = File::from(open(
-        path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
-    match statat(&directory, "root-secret.cred", AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => return Err("root-secret.cred already exists".into()),
-        Err(rustix::io::Errno::NOENT) => (),
-        Err(error) => return Err(error.into()),
+impl Storage {
+    fn init(
+        self,
+        paths: aster_mesh::paths::Paths,
+        mission_name: &str,
+        authority: Option<PathBuf>,
+        json: bool,
+    ) -> Result<String, Error> {
+        #[cfg(not(any(target_os = "linux", test)))]
+        let _ = (paths, mission_name);
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *seed)?;
+        match self {
+            Self::None => {
+                if json || authority.is_some() {
+                    return Err(
+                        "--storage none writes raw bytes and cannot use --json or --authority"
+                            .into(),
+                    );
+                }
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(&*seed)?;
+                stdout.flush()?;
+                Ok(String::new())
+            }
+            #[cfg(any(target_os = "linux", test))]
+            Self::Systemd => {
+                let path = match authority {
+                    Some(path) => std::path::absolute(path)?,
+                    None => paths.mission_directory(mission_name)?,
+                };
+                systemd::SYSTEMD.save(&path, &seed)?;
+                let display = path.to_string_lossy();
+                if json {
+                    Ok(format!("{}\n", serde_json::json!({"authority": display})))
+                } else {
+                    Ok(format!("Created mission authority at {display}\n"))
+                }
+            }
+        }
     }
-    rustix::fs::fchmod(&directory, Mode::from_raw_mode(0o700))?;
-    let mut seed = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *seed)?;
-    let encrypted = encrypt(&seed)?;
-    let mut file = File::from(openat(
-        &directory,
-        "root-secret.cred",
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )?);
-    let result = (|| {
-        file.write_all(&encrypted)?;
-        file.sync_all()?;
-        directory.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        rustix::fs::unlinkat(&directory, "root-secret.cred", AtFlags::empty())
-            .map_err(|_| "initialization failed and the partial file could not be removed")?;
-        directory.sync_all()?;
-    }
-    result
-}
 
-fn encrypt(seed: &[u8; 32]) -> Result<Vec<u8>, Error> {
-    let mut child = credential_command()
-        .args([
-            "--with-key=host",
-            "--name=root-secret.cred",
-            "encrypt",
-            "-",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or("cannot open encryption input")?
-        .write_all(seed);
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        return Err(format!("systemd-creds host encryption failed ({})", output.status).into());
+    fn decrypt(self, path: &Path) -> Result<Zeroizing<[u8; 32]>, Error> {
+        let mut file = File::from(open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let mut seed = Zeroizing::new([0u8; 32]);
+        match self {
+            Self::None => {
+                file.read_exact(&mut *seed)?;
+                if file.read(&mut [0])? != 0 {
+                    return Err("mission root secret must be exactly 32 bytes".into());
+                }
+            }
+            #[cfg(any(target_os = "linux", test))]
+            Self::Systemd => systemd::SYSTEMD.decrypt(file, &mut seed)?,
+        }
+        Ok(seed)
     }
-    written?;
-    if output.stdout.is_empty() {
-        return Err("systemd-creds returned no encrypted credential".into());
-    }
-    Ok(output.stdout)
-}
-
-// sudo reads authentication from the controlling terminal, not piped stdin.
-fn credential_command() -> Command {
-    credential_command_for(
-        rustix::process::geteuid().is_root(),
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/tty")
-            .is_ok(),
-    )
-}
-
-fn credential_command_for(root: bool, terminal: bool) -> Command {
-    if root {
-        return Command::new("systemd-creds");
-    }
-    let mut command = Command::new("sudo");
-    if !terminal {
-        command.arg("-n");
-    }
-    command.args(["--", "systemd-creds"]);
-    command
 }
 
 #[cfg(test)]

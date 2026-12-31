@@ -14,6 +14,8 @@ fn issue_output_defaults_to_label_and_preserves_explicit_paths() {
             "asteradm",
             "mission",
             "issue",
+            "--storage",
+            "systemd",
             "sample",
             "--node",
             "Node-1.example",
@@ -45,15 +47,48 @@ fn issue_output_defaults_to_label_and_preserves_explicit_paths() {
     }
 }
 
-#[test]
-fn credential_child_uses_only_required_elevation() {
-    for (root, tty, program, prefix) in [
-        (true, false, "systemd-creds", vec![]),
-        (false, true, "sudo", vec!["--", "systemd-creds"]),
-        (false, false, "sudo", vec!["-n", "--", "systemd-creds"]),
-    ] {
-        let command = credential_command_for(root, tty);
-        assert_eq!(command.get_program(), program);
-        assert_eq!(command.get_args().collect::<Vec<_>>(), prefix);
+fn mock_systemd(listener: std::os::unix::net::UnixListener) {
+    use std::io::{BufRead, BufReader};
+
+    use serde_json::json;
+    use varlink::{Reply, Request};
+
+    let mut saved = None;
+    for method in ["Encrypt", "Decrypt"] {
+        let mut stream = BufReader::new(listener.accept().unwrap().0);
+        let mut frame = Vec::new();
+        stream.read_until(0, &mut frame).unwrap();
+        assert_eq!(frame.pop(), Some(0));
+        let request: Request<'_> = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(request.method, format!("io.systemd.Credentials.{method}"));
+        let params = request.parameters.unwrap();
+        assert_eq!(params["scope"], "user");
+        assert_eq!(params["name"], "root-secret.cred");
+        let reply = if method == "Encrypt" {
+            saved = Some(params["data"].clone());
+            json!({"blob": "YmxvYg=="})
+        } else {
+            assert_eq!(params["blob"], "YmxvYg==");
+            json!({"data": saved.take().unwrap()})
+        };
+        serde_json::to_writer(stream.get_mut(), &Reply::parameters(Some(reply))).unwrap();
+        stream.get_mut().write_all(&[0]).unwrap();
     }
+}
+
+#[test]
+fn systemd_round_trip_requests_user_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("socket");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || mock_systemd(listener));
+    let storage = systemd::SystemdStorage {
+        socket: socket.to_str().unwrap(),
+    };
+    storage.save(dir.path(), &[7; 32]).unwrap();
+    let mut seed = [0; 32];
+    let file = File::open(dir.path().join(systemd::NAME)).unwrap();
+    storage.decrypt(file, &mut seed).unwrap();
+    server.join().unwrap();
+    assert_eq!(seed, [7; 32]);
 }

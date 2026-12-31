@@ -17,10 +17,29 @@ rustix.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+base64 = "=0.23.1"
+dlopen2 = { version = "=0.8.2", default-features = false }
+goblin = { version = "=0.10.3", default-features = false, features = ["std", "elf32", "elf64", "endian_fd"] }
+libc.workspace = true
+varlink = "=13.0.0"
+
+[target.'cfg(not(target_os = "linux"))'.dev-dependencies]
+base64 = "=0.23.1"
+dlopen2 = { version = "=0.8.2", default-features = false }
+goblin = { version = "=0.10.3", default-features = false, features = ["std", "elf32", "elf64", "endian_fd"] }
+libc.workspace = true
+varlink = "=13.0.0"
+
 [dev-dependencies]
 aster-core = { path = "../aster-core" }
 aster-agent = { path = "../aster-agent", default-features = false }
 aster-node = { path = "../aster-node" }
+tempfile = "=3.27.0"
 
-[lints]
-workspace = true
+[lints.rust]
+# Only the systemd 252–255 binding opts into unsafe code.
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"

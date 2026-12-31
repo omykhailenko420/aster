@@ -1,6 +1,15 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum Storage {
+    /// Manage the raw 32-byte root secret yourself.
+    None,
+    /// Use host credentials as root on systemd 252–255, or user credentials on 256+.
+    #[cfg(any(target_os = "linux", test))]
+    Systemd,
+}
 
 #[derive(Parser)]
 #[command(about = "Aster administration utility", disable_help_subcommand = true)]
@@ -38,8 +47,10 @@ pub(crate) enum MissionCommand {
         /// Mission name (one path component).
         #[arg(value_name = "MISSION_NAME", value_parser = parse_mission_name)]
         mission_name: String,
-        /// Encrypted root secret file. Defaults to $XDG_DATA_HOME/aster/missions/MISSION_NAME/root-secret.cred.
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_enum)]
+        storage: Storage,
+        /// Path to the root secret. Required for --storage none.
+        #[arg(long, value_name = "PATH", required_if_eq("storage", "none"))]
         root_secret: Option<PathBuf>,
         /// Node label shown in the result.
         #[arg(long, value_name = "LABEL", value_parser = parse_node_label)]
@@ -56,12 +67,15 @@ pub(crate) enum MissionCommand {
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
     },
-    /// Create an encrypted mission root secret.
+    /// Create a mission root secret. With --storage none, stdout contains only the raw seed.
     Init {
         /// Mission name (one path component).
         #[arg(value_name = "MISSION_NAME", value_parser = parse_mission_name)]
         mission_name: String,
-        /// Authority directory. Defaults to $XDG_DATA_HOME/aster/missions/MISSION_NAME.
+        #[arg(long, value_enum)]
+        storage: Storage,
+        /// Systemd authority directory. Defaults to $XDG_DATA_HOME/aster/missions/MISSION_NAME.
+        #[cfg_attr(not(any(target_os = "linux", test)), arg(hide = true))]
         #[arg(long, value_name = "PATH")]
         authority: Option<PathBuf>,
     },
