@@ -19,6 +19,8 @@ compatibility matrix format.
 
 ### Added
 
+- Use `asteradm mission init --init-ledger` to create an empty authority ledger
+  for an existing mission. `mission issue` does not record issuances yet.
 - Add user-specific default paths and `--system` for configuration, keys, missions, and client data.
 - Add `asterctl mission list` to show the loaded mission.
 - Add `asteradm node inspect` to show existing node database statistics

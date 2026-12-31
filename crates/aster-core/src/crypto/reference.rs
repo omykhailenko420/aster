@@ -868,6 +868,16 @@ impl ReferenceProvisioner {
         })
     }
 
+    /// Mission identifier for binding durable authority records.
+    pub const fn mission_id(&self) -> [u8; 32] {
+        self.mission
+    }
+
+    /// Public identity of the issuing authority.
+    pub const fn authority_id(&self) -> NodeId {
+        self.authority_id
+    }
+
     /// Issues a unique ordinary node identity with only the requested grants.
     pub fn issue_node(
         &mut self,

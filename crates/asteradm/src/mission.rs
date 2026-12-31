@@ -13,6 +13,7 @@ use crate::{
 };
 
 mod issue;
+mod store;
 #[cfg(any(target_os = "linux", test))]
 mod systemd;
 
@@ -26,7 +27,30 @@ pub(crate) fn run(
             storage,
             authority,
             mission_name,
-        } => storage.init(paths, &mission_name, authority, json),
+            init_ledger,
+            root_secret,
+        } => {
+            if !init_ledger {
+                return storage.init(paths, &mission_name, authority, json);
+            }
+            let directory = authority_directory(paths, &mission_name, authority)?;
+            let path = storage.secret_path(root_secret, Ok(directory.clone()))?;
+            let provisioner =
+                aster_mesh::ReferenceProvisioner::from_seed(*storage.decrypt(&path)?)?;
+            store::Ledger::open(&directory, &provisioner, true)?;
+            let ledger = directory.join(store::NAME);
+            if json {
+                Ok(format!(
+                    "{}\n",
+                    serde_json::json!({"ledger": ledger.to_string_lossy()})
+                ))
+            } else {
+                Ok(format!(
+                    "Created empty authority ledger at {}\n",
+                    ledger.display()
+                ))
+            }
+        }
         MissionCommand::Issue {
             storage,
             mission_name,
@@ -36,16 +60,7 @@ pub(crate) fn run(
             control_authority,
             out,
         } => {
-            #[cfg(not(any(target_os = "linux", test)))]
-            let _ = mission_name;
-            let path = match (storage, root_secret) {
-                (_, Some(path)) => path,
-                #[cfg(any(target_os = "linux", test))]
-                (Storage::Systemd, None) => {
-                    paths.mission_directory(&mission_name)?.join(systemd::NAME)
-                }
-                (Storage::None, None) => return Err("--storage none requires --root-secret".into()),
-            };
+            let path = storage.secret_path(root_secret, paths.mission_directory(&mission_name))?;
             let out = issue_output_path(&node, out);
             let serial = issue::issue(storage, &path, &grants, control_authority, &out)?;
             let display = out.to_string_lossy();
@@ -67,7 +82,33 @@ fn issue_output_path(node: &str, out: Option<PathBuf>) -> PathBuf {
     out.unwrap_or_else(|| PathBuf::from(format!("./{node}.bundle")))
 }
 
+fn authority_directory(
+    paths: aster_mesh::paths::Paths,
+    name: &str,
+    authority: Option<PathBuf>,
+) -> Result<PathBuf, Error> {
+    Ok(match authority {
+        Some(path) => std::path::absolute(path)?,
+        None => paths.mission_directory(name)?,
+    })
+}
+
 impl Storage {
+    fn secret_path(
+        self,
+        path: Option<PathBuf>,
+        directory: Result<PathBuf, String>,
+    ) -> Result<PathBuf, Error> {
+        #[cfg(not(any(target_os = "linux", test)))]
+        let _ = directory;
+        match (self, path) {
+            (_, Some(path)) => Ok(path),
+            #[cfg(any(target_os = "linux", test))]
+            (Self::Systemd, None) => Ok(directory?.join(systemd::NAME)),
+            (Self::None, None) => Err("--storage none requires --root-secret".into()),
+        }
+    }
+
     fn init(
         self,
         paths: aster_mesh::paths::Paths,
@@ -94,10 +135,7 @@ impl Storage {
             }
             #[cfg(any(target_os = "linux", test))]
             Self::Systemd => {
-                let path = match authority {
-                    Some(path) => std::path::absolute(path)?,
-                    None => paths.mission_directory(mission_name)?,
-                };
+                let path = authority_directory(paths, mission_name, authority)?;
                 systemd::SYSTEMD.save(&path, &seed)?;
                 let display = path.to_string_lossy();
                 if json {

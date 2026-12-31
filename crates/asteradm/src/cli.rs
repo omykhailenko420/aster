@@ -67,15 +67,20 @@ pub(crate) enum MissionCommand {
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
     },
-    /// Create a mission root secret. With --storage none, stdout contains only the raw seed.
+    /// Create a mission root secret or initialize its ledger.
     Init {
         /// Mission name (one path component).
         #[arg(value_name = "MISSION_NAME", value_parser = parse_mission_name)]
         mission_name: String,
         #[arg(long, value_enum)]
         storage: Storage,
-        /// Systemd authority directory. Defaults to $XDG_DATA_HOME/aster/missions/MISSION_NAME.
-        #[cfg_attr(not(any(target_os = "linux", test)), arg(hide = true))]
+        /// Create an empty ledger for an existing authority. Leave the root secret unchanged.
+        #[arg(long)]
+        init_ledger: bool,
+        /// Existing root secret for --init-ledger. Required with --storage none.
+        #[arg(long, value_name = "PATH", requires = "init_ledger")]
+        root_secret: Option<PathBuf>,
+        /// Authority directory. Defaults to $XDG_DATA_HOME/aster/missions/MISSION_NAME.
         #[arg(long, value_name = "PATH")]
         authority: Option<PathBuf>,
     },

@@ -19,20 +19,22 @@ to create node bundles with the required permissions.
 Both commands require a mission name and an explicit storage choice.
 .TP
 .B \-\-storage none
-Initialization writes exactly 32 raw bytes to standard output.
+Root secret generation writes exactly 32 raw bytes to standard output.
 Pipe them directly to your secret manager.
 You are responsible for encryption and storage.
 Do not combine this mode with
 .B \-\-json
 or
 .B \-\-authority
-during initialization.
-For issuance, supply the decrypted 32-byte file with
+when generating a root secret.
+For issuance or ledger initialization, supply the decrypted 32-byte file with
 .BR "\-\-root-secret PATH" .
 .TP
 .B \-\-storage systemd
 Available on Linux only.
-On systemd 252 through 255, run as root.
+On systemd 252 through 255, run as root. Use
+.B \-\-system
+consistently to avoid relying on the invoking account's home directory.
 The command uses the host key through the versioned libsystemd-shared library.
 On systemd 256 or later, the credentials Varlink service must be available.
 Run both commands as the same user on the same host.
@@ -58,6 +60,28 @@ to select another directory.
 .PP
 The command creates missing directories and rejects existing output files.
 Directory permissions are 0700. File permissions are 0600.
+.RE
+.PP
+.B init MISSION_NAME \-\-storage MODE \-\-init\-ledger [\-\-authority PATH] [\-\-root\-secret PATH]
+.RS 4
+Create an empty schema v1 ledger in
+.B authority.redb
+for an existing mission. With systemd, read
+.B root-secret.cred
+from the authority directory unless you supply a different path.
+With external storage, supply the decrypted file.
+You cannot replace an existing ledger or change the root secret this way.
+.PP
+Use one authority directory and the same account for the life of the mission.
+The account must own the directory (0700) and the ledger (0600).
+Protect the host storage and backups.
+The ledger holds unencrypted administrative records.
+If you lose the ledger, recover it from backup.
+Initializing a new one cannot recover prior operations.
+.PP
+Initialization does not import past issuances.
+.B mission issue
+does not use the ledger yet.
 .RE
 .PP
 .B issue MISSION_NAME \-\-storage MODE \-\-node LABEL \-\-grant GRANT... [\-\-root-secret PATH] \%[\-\-control-authority] [\-\-out PATH]

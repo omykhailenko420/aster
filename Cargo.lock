@@ -444,9 +444,13 @@ dependencies = [
  "getrandom 0.4.4",
  "goblin",
  "libc",
+ "redb",
  "rustix",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
+ "uuid",
  "varlink",
  "zeroize",
 ]

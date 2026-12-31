@@ -5,8 +5,8 @@ use zeroize::Zeroizing;
 
 use crate::{Error, cli::Storage};
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct Grant {
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
+pub(super) struct Grant {
     kind: String,
     scope: String,
     epochs: Vec<u64>,
@@ -55,6 +55,16 @@ impl Grant {
     }
 }
 
+pub(super) fn parse_grants(grants: &[String]) -> Result<Vec<Grant>, Error> {
+    let mut grants = grants
+        .iter()
+        .map(|grant| Grant::parse(grant))
+        .collect::<Result<Vec<_>, _>>()?;
+    grants.sort();
+    grants.dedup();
+    Ok(grants)
+}
+
 pub(super) fn issue(
     storage: Storage,
     root_secret: &Path,
@@ -62,12 +72,7 @@ pub(super) fn issue(
     control_authority: bool,
     out: &Path,
 ) -> Result<String, Error> {
-    let mut grants = grants
-        .iter()
-        .map(|grant| Grant::parse(grant))
-        .collect::<Result<Vec<_>, _>>()?;
-    grants.sort();
-    grants.dedup();
+    let grants = parse_grants(grants)?;
     match std::fs::symlink_metadata(out) {
         Ok(_) => return Err("output path already exists".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),

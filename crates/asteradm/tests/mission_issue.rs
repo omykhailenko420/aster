@@ -295,6 +295,8 @@ fn systemd_round_trip_uses_the_default_mission_directory() {
         assert_success(command("init").output().unwrap());
         let directory = data.join("aster/missions/sample");
         private(&directory.join("root-secret.cred"));
+        assert_success(command("init").arg("--init-ledger").output().unwrap());
+        private(&directory.join("authority.redb"));
         assert_eq!(
             fs::metadata(directory).unwrap().permissions().mode() & 0o777,
             0o700
